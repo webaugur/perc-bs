@@ -47,7 +47,8 @@ Every file is checked against a SHA-256 hash built into `percbs/sbr.py`. A wrong
 | `probe` (alias `backup`) [`--size 256\|512`] | yes | reads | `lsirec-bs info` + `readsbr` + SHA-256 + identify. No halt, no write. Default size is megarec's rule: 512 if PCI revision >= 3 (this card: 05), else 256 |
 | `flash-id` | yes | window regs + CFI commands, no flash change | `megarec-bs identify`: CFI query, prints command set, size and erase regions |
 | `flash-dump` | yes | same as `flash-id`, then reads | Reads the whole flash chip to `backups/flash-...-megarec-dump.bin` (not a megarec operation) |
-| `cleanflash [--rev D1] [--passes 2]` | yes | **ERASES flash** | unbind, SBR backup + exact STK/MOD match for `--rev`, `flash-dump`, then `megarec-bs cleanflash ERASE` per pass. `--yes` or the typed phrase `CLEANFLASH D1 0000:06:00.0`. `--image` is refused (not ported) |
+| `cleanflash [--rev D1] [--passes 2]` | yes | **ERASES flash** | unbind, SBR backup + exact STK/MOD match for `--rev`, `flash-dump`, then `megarec-bs cleanflash ERASE` per pass. `--yes` or the typed phrase `CLEANFLASH D1 0000:06:00.0`. `--image PATH`: one pass of `megarec-bs cleanflash ERASE PATH` (erase, program, verify; image parsed first) |
+| `revert [--rev D1] [--rom PATH]` | yes | **ERASES + PROGRAMS flash, writes SBR** | Fohdeesha `BIGD1RVT`: unbind, SBR backup + exact STK/MOD match, `flash-dump`, `cleanflash ERASE BIG710.rom`, halt, `writesbr BIGD1STK.sbr`, `verifysbr`. Then cold boot. `--yes` or `REVERT D1 0000:06:00.0`. `--dry-run` executes nothing |
 | `writesbr --rev D1 --file F` | yes | **writes SBR** | F must exactly equal a kit template of that rev; the card's current SBR must exactly match STK or MOD of that rev. halt + writesbr + verifysbr. `--yes` or `WRITESBR D1 0000:06:00.0` |
 | `m0flash`, `readspd`, `writespd`, `recover` | no | no | Print why they are not ported; exit 3 |
 | `flash --dry-run` | no | no | Prints every step and command, plus blockers |
@@ -56,7 +57,7 @@ Every file is checked against a SHA-256 hash built into `percbs/sbr.py`. A wrong
 | `flash --resume ...` | yes | **writes** | SBR already `MOD`: halt + hostboot + erase + program only (same as `D1-H710`) |
 | `setsas --sas-address X` | yes | writes SAS addr | After the post-flash reboot: `sas2flash -o -sasadd X`, then `verify` |
 | `verify` | yes | reads | `sas2flash -c 0 -list`. Passes only on `Firmware Product ID : 0x2214 (IT)` |
-| `restore-sbr --file F` | yes | **writes SBR** | Writes a file that exactly equals `BIGD1STK.sbr` / `BIGB0STK.sbr` back. Part of a revert |
+| `restore-sbr --file F` | yes | **writes SBR** | Writes a file that exactly equals `BIGD1STK.sbr` / `BIGB0STK.sbr` back. SBR only; `revert` also puts BIG710.rom back |
 
 Global options: `--pci 0000:06:00.0` (the default is the only LSI device), `--kit DIR`, `--out DIR` (default `~/Documents/Grok_Automation/perc-lsirec/backups`). Under sudo, files go to the invoking user's home and are chowned back to that user.
 
@@ -139,7 +140,19 @@ sudo ./perc-bs verify
 
 ## Revert to Dell
 
-Fohdeesha `BIGD1RVT.bat` is `megarec -cleanflash 0 BIG710.rom` then `megarec -writesbr 0 BIGD1STK.sbr`. On Linux only the erase and the SBR write exist; programming an image is not ported: `restore-sbr --file .../BIGD1STK.sbr`. **There is no Linux way to put the Dell MegaRAID image `BIG710.rom` back.** Reverting the firmware still needs the FreeDOS image and `BIGD1RVT`.
+Fohdeesha `BIGD1RVT.bat` is `megarec -cleanflash 0 BIG710.rom` then `megarec -writesbr 0 BIGD1STK.sbr`. `perc-bs revert` does the same from Linux:
+
+```
+./perc-bs kit --extract                     # copies BIG710.rom to ~/Documents/Grok_Automation/perc-lsirec/rom/ (not into git)
+./perc-bs revert --rev D1 --dry-run         # prints the steps, runs nothing
+sudo ./perc-bs revert --rev D1              # type: REVERT D1 0000:06:00.0
+```
+
+Then power off completely and boot; the card should come back as 1000:005b. `--rom PATH` picks another copy; it must have the BIG710.rom sha256 (`1a07b5c0…7190db705`). Works from either SBR personality (1000:005b or 1000:0087 IT), like DOS megarec. `--rev B0` = `BIGB0RVT` (same ROM, `BIGB0STK.sbr`).
+
+**Needs a 32 MB flash chip** (BIG710 writes up to 0x1ffffff). Run `sudo ./perc-bs flash-id` first; it must print 33554432 bytes. On a smaller chip `megarec-bs` refuses before erasing.
+
+If programming fails part way, the flash is partly programmed: **do not power off**; rerun the printed `megarec-bs ... cleanflash ERASE .../BIG710.rom` command, or boot the FreeDOS image and run `BIGD1RVT`.
 
 ## megarec port
 
@@ -160,7 +173,9 @@ Fohdeesha `BIGD1RVT.bat` is `megarec -cleanflash 0 BIG710.rom` then `megarec -wr
 
 **Linux differences.** Memory decode comes from sysfs `enable` (megarec sets COMMAND bits 1 and 2; bus master is not needed for CPU MMIO). The window-latch loop gives up after 1000 tries (megarec loops forever). `dump` is extra: it reads through the same window.
 
-**Not ported:** `-m0flash` and `-cleanflash <image>` (image parser `0x1234f` plus program/verify), Intel command-set erase/program, FlashId fallback `0x12a31`, `-readspd`/`-writespd`, `-readsbr`/`-writesbr` (use lsirec-bs), and `-recover`. Putting `BIG710.rom` back still needs DOS.
+**Image program (ported).** `cleanflash ERASE <image>` walks the image like `0x1234f` (64 KB steps, headers at +0/+0x20/+0x2020/+0xff80, "2208" components, CRC-32 checks), then for each component programs 16-bit words with `AA@AAA 55@554 A0@AAA word@addr` (skipping 0xFFFF), toggle-polls, resets with `F0`, and byte-verifies. `megarec-bs imageinfo FILE` prints the walk without a device.
+
+**Not ported:** `-m0flash` (per-component erase), secondary iMR images, Intel command-set erase/program, FlashId fallback `0x12a31`, `-readspd`/`-writespd`, `-readsbr`/`-writesbr` (use lsirec-bs), and `-recover`.
 
 The port has run only against `megarec-bs-sim` (a register and x16 AMD NOR model). It has never touched this card.
 
@@ -171,7 +186,7 @@ The port has run only against `megarec-bs-sim` (a register and x16 AMD NOR model
 - Step 8 depends on the adapter reset in `halt`/`hostboot` reloading the new SBR, so the device comes back as `1000:0087`. lsirec's README describes it that way. It has not been observed on this card. If it doesn't happen, the tool stops before any erase and tells you to cold boot and use `--resume`.
 - 512-byte SBR read/write on this EEPROM (I2C `0x54`, 16-bit addressing, `DCR_SBR_SELECT 0xb500001b`) is new code. Only the 256-byte read has run on this card.
 - The SAS address can't be read from the card while it is in FAULT. It comes from you (the sticker).
-- Reverting the firmware needs DOS (see above).
+- `revert` has run only against the software model (BIG710 programmed on a 32 MB model and compared byte for byte). It has not run on this card. Programming ~2.1 million words through the 256K window takes far longer than an erase; the speed is untested.
 
 ## SBR layout (from the Fohdeesha images)
 

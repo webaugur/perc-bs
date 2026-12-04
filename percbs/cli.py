@@ -218,6 +218,7 @@ def cmd_kit(args):
         print("  SBR  %-14s %s" % (name, kit.sbr_path(name)))
     for rev in sbrmod.FIRMWARE:
         print("  FW   %-14s %s" % (rev, kit.fw_path(rev)))
+    print("  ROM  %-14s %s" % (sbrmod.ROM_NAME, kit.rom_path()))
     print("  TOOL lsiutil        " + kit.lsiutil)
     print("  TOOL sas2flash      " + kit.sas2flash)
     for e in errs:
@@ -239,7 +240,8 @@ def extract_kit(kit):
              "usr/local/bin/B0-H710", "usr/local/bin/D1-H710",
              "usr/local/bin/setsas", "usr/local/bin/info"])
     sbrdir = os.path.join(kit.root, "sbr")
-    if not all(os.path.isfile(os.path.join(sbrdir, n)) for n in sbrmod.TEMPLATES):
+    romdst = os.path.join(kit.root, "rom", sbrmod.ROM_NAME)
+    if not (all(os.path.isfile(os.path.join(sbrdir, n)) for n in sbrmod.TEMPLATES) and os.path.isfile(romdst)):
         if not os.path.isfile(hw.FREEDOS_ISO):
             raise Abort("FreeDOS ISO not found: " + hw.FREEDOS_ISO)
         tmp = os.path.join(kit.root, "freedos-extract")
@@ -247,12 +249,16 @@ def extract_kit(kit):
         run(["7z", "e", "-y", "-o" + os.path.join(tmp, "img"), os.path.join(tmp, "good.img")])
         run(["7z", "e", "-y", "-o" + os.path.join(tmp, "fat"),
              os.path.join(tmp, "img", "0.fat")] + list(sbrmod.TEMPLATES) + ["BIGD1RVT.bat", "BIGB0RVT.bat",
-                                                                           "BIGD1CRS.bat", "BIGB0CRS.bat"])
+                                                                           "BIGD1CRS.bat", "BIGB0CRS.bat",
+                                                                           sbrmod.ROM_NAME])
         os.makedirs(sbrdir, exist_ok=True)
         for n in sbrmod.TEMPLATES:
             dst = os.path.join(sbrdir, n)
             if not os.path.exists(dst):
                 shutil.copy2(os.path.join(tmp, "fat", n), dst)
+        os.makedirs(os.path.dirname(romdst), exist_ok=True)
+        if not os.path.exists(romdst):
+            shutil.copy2(os.path.join(tmp, "fat", sbrmod.ROM_NAME), romdst)
 
 
 def cmd_identify(args):
@@ -465,8 +471,9 @@ def build_plan(card, kit, rev, resume, out, ts, log, cleanflash=False):
     return steps
 
 
-def cleanflash_steps(pci, out, ts, log, passes):
-    """Fohdeesha BIGD1CRS.bat: 'megarec -cleanflash 0' twice, then -writesbr."""
+def cleanflash_steps(pci, out, ts, log, passes, image=None):
+    """Fohdeesha BIGD1CRS.bat: 'megarec -cleanflash 0' twice, then -writesbr.
+    With image (BIGD1RVT.bat): 'megarec -cleanflash 0 BIG710.rom' (erase, program, verify)."""
     dump = os.path.join(out, "flash-%s-%s-megarec-dump.bin" % (pci.replace(":", "_"), ts))
     steps = []
 
@@ -476,6 +483,14 @@ def cleanflash_steps(pci, out, ts, log, passes):
         say(log, "flash dump sha256 %s" % sbrmod.sha256(sbrmod.read_bytes(dump)))
     steps.append(Step("Read the whole flash chip to a file through the flash window (CFI query + reads)",
                       shlex.join(megarec_argv(pci, "dump", dump)), do_dump))
+    if image:
+        argv = megarec_argv(pci, "cleanflash", "ERASE", image)
+        steps.append(Step("ERASE flash, then PROGRAM and VERIFY %s (Linux megarec -cleanflash with image)"
+                          % os.path.basename(image), shlex.join(argv),
+                          lambda: run(argv, log, expect="components programmed and verified",
+                                      refuse="Verify failed"),
+                          danger=True))
+        return steps
     for n in range(1, passes + 1):
         steps.append(Step("ERASE flash with the Linux port of megarec -cleanflash (no image), pass %d of %d"
                           % (n, passes),
@@ -484,6 +499,24 @@ def cleanflash_steps(pci, out, ts, log, passes):
                                       expect="cleanflash done", refuse="Erasing Error"),
                           danger=True))
     return steps
+
+
+def check_image(path, require_rom=False):
+    """Parse an image with megarec-bs imageinfo (file only, no device)."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise Abort("image not found: %s" % path)
+    if require_rom:
+        h = sbrmod.sha256(sbrmod.read_bytes(path))
+        if h != sbrmod.ROM_SHA256:
+            raise Abort("%s sha256 %s is not the Fohdeesha %s (%s)" % (path, h, sbrmod.ROM_NAME, sbrmod.ROM_SHA256))
+    need_megarec()
+    r = subprocess.run([MEGAREC, "imageinfo", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True)
+    print(r.stdout, end="")
+    if r.returncode != 0 or "all checksums OK" not in r.stdout:
+        raise Abort("megarec-bs rejected image %s; nothing done" % path)
+    return path
 
 
 def unload_unbind_steps(pci, log):
@@ -531,8 +564,9 @@ def gate_card(args, rev=None):
     if len(cards) != 1:
         print_cards(cards)
         raise Abort("exactly one LSI device must be in the machine. Remove the others.")
-    if card.device != hw.DEV_MEGARAID:
-        raise Abort("%s is 1000:%04x; the megarec ports only drive the SAS2208 MegaRAID personality 1000:005b"
+    if card.device not in (hw.DEV_MEGARAID, hw.DEV_SAS2308):
+        # megarec 0x1500b treats 0x5b and 0x80-0x8f as type 3 (2208); its device list 0x3215c has both
+        raise Abort("%s is 1000:%04x; the megarec ports drive only 1000:005b (Dell SBR) or 1000:0087 (IT SBR)"
                     % (card.addr, card.device))
     blk = hw.block_devices_on(card.addr)
     if blk:
@@ -600,12 +634,10 @@ def cmd_flash_dump(args):
 
 
 def cmd_cleanflash(args):
-    if args.image:
-        raise Abort("cleanflash with an image (erase + program) is not ported: megarec's image parser "
-                    "(0x1234f) and program/verify path were not verified. Nothing done.")
     rev = args.rev
-    argv = (["--pci", args.pci] if args.pci else []) + ["cleanflash", "--rev", rev,
-                                                      "--passes", str(args.passes), "--yes"]
+    image = check_image(args.image) if args.image else None
+    argv = (["--pci", args.pci] if args.pci else []) + ["cleanflash", "--rev", rev] \
+        + (["--image", image] if image else ["--passes", str(args.passes)]) + ["--yes"]
     kit = hw.Kit(args.kit)
     card = gate_card(args, rev)
     tpl, terrs = kit.load_templates()
@@ -620,13 +652,14 @@ def cmd_cleanflash(args):
     def plan(log):
         return (unload_unbind_steps(pci, log)
                 + [sbr_match_step(card, kit, rev, ("STK", "MOD"), pre, log)]
-                + cleanflash_steps(pci, out, ts, log, args.passes))
-    print("perc-bs cleanflash plan: %s  rev %s" % (pci, rev))
+                + cleanflash_steps(pci, out, ts, log, args.passes, image))
+    print("perc-bs cleanflash plan: %s  rev %s%s" % (pci, rev, "  image " + image if image else ""))
     print("card: " + card.summary())
     want = "CLEANFLASH %s %s" % (rev, pci)
     ok = run_plan(args, card, plan(None), want, argv, "cleanflash",
-                  "After this the card has NO firmware in flash. Continue with: "
-                  + sudo_hint(["flash", "--rev", rev, "--sas-address", "<16 hex>"]))
+                  ("After this the flash holds %s. The SBR is unchanged." % os.path.basename(image)) if image else
+                  ("After this the card has NO firmware in flash. Continue with: "
+                   + sudo_hint(["flash", "--rev", rev, "--sas-address", "<16 hex>"])))
     if ok is not True:
         return ok
     outdir(args)
@@ -683,10 +716,67 @@ def cmd_writesbr(args):
     return 0
 
 
+def cmd_revert(args):
+    """Fohdeesha BIGD1RVT.bat / BIGB0RVT.bat:
+         megarec -cleanflash 0 BIG710.rom
+         megarec -writesbr 0 BIG<rev>STK.sbr"""
+    rev = args.rev
+    kit = hw.Kit(args.kit)
+    rom = os.path.abspath(os.path.expanduser(args.rom)) if args.rom else kit.rom_path()
+    if not os.path.isfile(rom):
+        raise Abort("%s not found at %s. Run '%s kit --extract' (copies it from the FreeDOS ISO to %s), "
+                    "or pass --rom /tmp/dosfat/%s" % (sbrmod.ROM_NAME, rom, ME, os.path.join(kit.root, "rom", sbrmod.ROM_NAME), sbrmod.ROM_NAME))
+    rom = check_image(rom, require_rom=True)
+    tpl, terrs = kit.load_templates()
+    if terrs:
+        raise Abort("kit SBR templates: " + "; ".join(terrs))
+    stk = kit.sbr_path(sbrmod.template_name(rev, "STK"))
+    card = gate_card(args, rev)
+    out = os.path.abspath(os.path.expanduser(args.out))
+    ts = stamp()
+    pci = card.addr
+    size = sbrmod.TEMPLATES[sbrmod.template_name(rev, "STK")][2]
+    pre = os.path.join(out, "sbr-%s-%s-prerevert-%d.bin" % (pci.replace(":", "_"), ts, size))
+    argv = (["--pci", args.pci] if args.pci else []) + ["revert", "--rev", rev] \
+        + (["--rom", rom] if args.rom else []) + ["--yes"]
+
+    def plan(log):
+        return (unload_unbind_steps(pci, log)
+                + [sbr_match_step(card, kit, rev, ("STK", "MOD"), pre, log)]
+                + cleanflash_steps(pci, out, ts, log, 1, rom)
+                + [Step("Halt the IOP (HCB reset, IOC must stay RESET)", shlex.join(lsirec_argv(pci, "halt")),
+                        lambda: run(lsirec_argv(pci, "halt"), log, expect="IOC is RESET")),
+                   Step("WRITE stock SBR %s with read-back verify (= megarec -writesbr 0 %s)"
+                        % (os.path.basename(stk), os.path.basename(stk)),
+                        shlex.join(lsirec_argv(pci, "writesbr", stk)),
+                        lambda: run(lsirec_argv(pci, "writesbr", stk), log, expect="SBR verify OK"), danger=True),
+                   Step("Verify SBR again against %s" % os.path.basename(stk),
+                        shlex.join(lsirec_argv(pci, "verifysbr", stk)),
+                        lambda: run(lsirec_argv(pci, "verifysbr", stk), log, expect="SBR MATCHES"))])
+    print("perc-bs revert plan (BIG%sRVT): %s  rev %s" % (rev, pci, rev))
+    print("card: " + card.summary())
+    want = "REVERT %s %s" % (rev, pci)
+    ok = run_plan(args, card, plan(None), want, argv, "revert",
+                  "Then power off completely (cold) and boot. The card should come back as 1000:005b "
+                  "(PERC H710 Adapter, megaraid_sas).")
+    if ok is not True:
+        return ok
+    outdir(args)
+    log = Log(os.path.join(out, "revert-%s.log" % ts))
+    steps = plan(log)
+    for i, s in enumerate(steps, 1):
+        say(log, "\n== step %d/%d: %s" % (i, len(steps), s.title))
+        s.action()
+    say(log, "REVERT done: %s programmed and verified, %s written. Power off completely (cold), then boot. "
+        "Log: %s" % (sbrmod.ROM_NAME, os.path.basename(stk), log.path))
+    return 0
+
+
 NOT_PORTED = {
-    "m0flash": "megarec -m0flash parses the image into components (0x1234f: 64 KB multiple, BTBL/APP, "
-               "checkwords) and programs with AMD 0xA0 or Intel 0xE8/0x40 sequences; that path was not "
-               "verified end to end, so it is not ported. Use the lsiutil path (flash) or DOS.",
+    "m0flash": "megarec -m0flash erases per component ([0x32940] = 0 -> 0x11cbb sector erase over each "
+               "component) before programming; that per-component erase path was not "
+               "verified end to end, so it is not ported. cleanflash --image (erase + program) is ported "
+               "and covers the revert; use the lsiutil path (flash) for IT firmware.",
     "readspd": "megarec -readspd/-writespd use an I2C engine that was not reversed. Not ported.",
     "writespd": "megarec -readspd/-writespd use an I2C engine that was not reversed. Not ported.",
     "recover": "megarec -recover (SBR then flash recovery with the jumper procedure) was not reversed. Not ported.",
@@ -852,8 +942,8 @@ def cmd_restore_sbr(args):
         raise Abort("a kernel driver is still bound to %s" % card.addr)
     run(lsirec_argv(card.addr, "halt"), log, expect="IOC is RESET")
     run(lsirec_argv(card.addr, "writesbr", os.path.abspath(args.file)), log, expect="SBR verify OK")
-    say(log, "Stock SBR restored. Flash still holds whatever was last programmed; the Dell "
-        "MegaRAID image (BIG710.rom) can only be put back with DOS: BIGD1RVT / BIGB0RVT.")
+    say(log, "Stock SBR restored. Flash still holds whatever was last programmed. To put the Dell "
+        "MegaRAID image back as well, use: " + sudo_hint(["revert", "--rev", info["rev"]]))
     return 0
 
 
@@ -887,9 +977,14 @@ def main(argv=None):
     c = sub.add_parser("cleanflash", help="root: Linux megarec -cleanflash (no image); ERASES flash")
     c.add_argument("--rev", choices=("D1", "B0"), default="D1")
     c.add_argument("--passes", type=int, choices=(1, 2), default=2, help="BIGD1CRS runs it twice")
-    c.add_argument("--image", help="NOT PORTED (refused)")
+    c.add_argument("--image", help="erase, then program and verify this image (= megarec -cleanflash n image)")
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--yes", action="store_true")
+    rv = sub.add_parser("revert", help="root: BIG<rev>RVT: cleanflash with BIG710.rom, then writesbr BIG<rev>STK")
+    rv.add_argument("--rev", choices=("D1", "B0"), default="D1")
+    rv.add_argument("--rom", help="path to BIG710.rom (default: from the kit or /tmp/dosfat)")
+    rv.add_argument("--dry-run", action="store_true")
+    rv.add_argument("--yes", action="store_true")
     w = sub.add_parser("writesbr", help="root: write an exact kit SBR template (halt + writesbr + verify)")
     w.add_argument("--rev", choices=("D1", "B0"), default="D1")
     w.add_argument("--file", required=True)
@@ -911,7 +1006,7 @@ def main(argv=None):
     fn = {"status": cmd_status, "kit": cmd_kit, "identify": cmd_identify, "probe": cmd_probe,
           "backup": cmd_probe, "flash": cmd_flash, "setsas": cmd_setsas, "verify": cmd_verify,
           "restore-sbr": cmd_restore_sbr, "flash-id": cmd_flash_id, "flash-dump": cmd_flash_dump,
-          "cleanflash": cmd_cleanflash, "writesbr": cmd_writesbr,
+          "cleanflash": cmd_cleanflash, "writesbr": cmd_writesbr, "revert": cmd_revert,
           **{n: cmd_not_ported for n in NOT_PORTED}}[cmd]
     try:
         return fn(args)

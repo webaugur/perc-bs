@@ -221,6 +221,15 @@ class Kit:
                 return p
         return os.path.join(self.root, "sbr", name)
 
+    def rom_path(self):
+        """BIG710.rom from the DOS kit: kit/rom, kit/sbr, kit/dosfat, /tmp/dosfat."""
+        for d in (os.path.join(self.root, "rom"), os.path.join(self.root, "sbr"),
+                  os.path.join(self.root, "dosfat"), "/tmp/dosfat"):
+            p = os.path.join(d, sbrmod.ROM_NAME)
+            if os.path.isfile(p):
+                return p
+        return os.path.join(self.root, "rom", sbrmod.ROM_NAME)
+
     def fw_path(self, rev):
         return os.path.join(self.iso_root, "H710", sbrmod.FIRMWARE[rev][0])
 

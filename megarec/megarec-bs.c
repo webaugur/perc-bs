@@ -11,8 +11,11 @@
  *   dump        NOT a megarec operation: read the whole chip through the same
  *               window mechanism (0x1023e) so there is a backup before erase.
  *
- * Not ported: image programming (m0flash, cleanflash <image>), Intel command
- * set erase/program, FlashId fallback 0x12a31, SPD, SBR (use lsirec-bs), recover.
+ *   cleanflash <image>: then image walk 0x1234f, component program 0x11f05 ->
+ *               0x11bda -> 0x112a6 (AMD word program) and byte verify.
+ *
+ * Not ported: m0flash (per-component erase), Intel command set erase/program,
+ * FlashId fallback 0x12a31, secondary iMR 0x13cb1, SPD, SBR (use lsirec-bs), recover.
  *
  * Copyright (c) 2026 David L Norris. BSD-2-Clause (see ../LICENSE).
  */
@@ -418,8 +421,11 @@ static void dev_open(const char *pci)
     if (strchr(pci, '/') || strlen(pci) > 32) die("bad PCI address");
     snprintf(sys, sizeof sys, "/sys/bus/pci/devices/%s", pci);
     if (stat(sys, &st)) die("%s not found", sys);
-    if (sysfs_hex("vendor") != 0x1000 || sysfs_hex("device") != 0x005b)
-        die("%s is not 1000:005b (SAS2208 MegaRAID personality); refusing", pci);
+    /* 0x1500b: 0x5b and 0x80-0x8f are type 3; we accept only the two H710 Adapter
+       personalities: 0x005b (Dell MegaRAID SBR) and 0x0087 (IT SBR). */
+    unsigned long dev = sysfs_hex("device");
+    if (sysfs_hex("vendor") != 0x1000 || (dev != 0x005b && dev != 0x0087))
+        die("%s is not 1000:005b or 1000:0087 (SAS2208); refusing", pci);
     if (sysfs_hex("subsystem_vendor") != 0x1028 || sysfs_hex("subsystem_device") != 0x1f35)
         die("%s is not a Dell PERC H710 Adapter (1028:1f35); refusing", pci);
     snprintf(p, sizeof p, "%s/driver", sys);
@@ -465,6 +471,224 @@ static int flash_open(void)
     return cfi_query();
 }
 
+/* ------------------------------------------------------------ image */
+/*
+ * Image walk = 0x1234f (cleanflash/m0flash "Flashing Image"), component
+ * program = 0x11f05 -> 0x11bda -> 0x112a6 (AMD branch 0x11695).
+ */
+#define COMP_STEP        0x10000      /* 0x12467: no header -> next 64 KB */
+#define SIG_2208         0x38303232u  /* "2208" */
+#define SIG_FEXP         0x50584546u  /* "FEXP" at hdr+0x30 */
+
+static const uint16_t hdr_offsets[4] = { 0x0000, 0x0020, 0x2020, 0xff80 };  /* 0x32328 */
+static const char sig_table[] = "DOB2P471P511P518P523VRD1VRD21078DOB1LIN1PDRBEVRS2108SKIN22083108"; /* 0x320dc */
+
+static uint32_t le32(const uint8_t *b) { return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24; }
+
+/* 0x10010: table CRC-32 (poly 0xEDB88320 reflected), caller-supplied init, no final xor */
+static uint32_t crc_tab[256];
+static uint32_t img_crc(const uint8_t *b, uint32_t n, uint32_t c)
+{
+    if (!crc_tab[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t x = i;
+            for (int k = 0; k < 8; k++) x = (x & 1) ? (x >> 1) ^ 0xEDB88320u : x >> 1;
+            crc_tab[i] = x;
+        }
+    while (n--) c = crc_tab[(*b++ ^ c) & 0xff] ^ (c >> 8);
+    return c;
+}
+
+/* strcmp(hdr+0x10, s) == 0, the way megarec compares component names */
+static int name_is(const uint8_t *hdr, const char *s)
+{
+    size_t n = strlen(s);
+    return !memcmp(hdr + 0x10, s, n) && hdr[0x10 + n] == 0;
+}
+
+typedef struct {
+    uint32_t p, hdr, addr, len, off;
+    char name[5];
+} comp_t;
+
+/* 0x10191 */
+static int find_hdr(const uint8_t *img, uint32_t size, uint32_t p, uint32_t *hdr)
+{
+    for (int i = 0; i < 4; i++) {
+        uint32_t h = p + hdr_offsets[i];
+        if (h + 0x40 > size) continue;
+        for (int j = 0; j < 16; j++)
+            if (!memcmp(img + h, sig_table + 4 * j, 4)) { *hdr = h; return 1; }
+    }
+    return 0;
+}
+
+/* 0x100ae */
+static int comp_crc_ok(const uint8_t *img, const uint8_t *h, uint32_t p)
+{
+    uint32_t len = le32(h + 0x18), c;
+    if (le32(h + 0x30) == SIG_FEXP) {
+        uint32_t off = (uint32_t)(h + 0x38 - (img + p));
+        c = img_crc(img + p, off, 0);
+        c = img_crc(img + p + off + 4, len - off - 4, c);
+        return c == le32(h + 0x38);
+    }
+    c = img_crc(img + p, len - 4, 0);
+    return c == le32(img + p + len - 4);
+}
+
+/*
+ * Walk the image like 0x1234f + the offset rules of 0x11f05.
+ * flash_size = CFI size (0 = not known yet: skip offset rules).
+ * Returns component count, or -1 on "Invalid Flash Image".
+ */
+static int image_walk(const uint8_t *img, uint32_t size, uint32_t flash_size, comp_t *out, int max, int verbose)
+{
+    uint32_t p = 0;
+    int n = 0;
+    while (p < size) {
+        uint32_t ho;
+        if (!find_hdr(img, size, p, &ho)) { p += COMP_STEP; continue; }
+        const uint8_t *h = img + ho;
+        if (le32(h + 0x30) == SIG_FEXP && h[0x3c]) {
+            if (verbose) printf("Skipping the non-controller component = %.4s at 0x%x\n", h + 0x10, p);
+            p += COMP_STEP;
+            continue;
+        }
+        uint32_t addr = le32(h + 0x14), len = le32(h + 0x18);
+        int bad = 0;
+        if (le32(h) != SIG_2208) {        /* 0x124c6: only "2208" is valid for device 0x5b */
+            printf("component at 0x%x has signature %.4s, not 2208\n", p, h);
+            bad = 1;
+        }
+        if (len == 0 || (len & 0x1ffff)) bad = 1;                 /* 0x12843 */
+        if (!bad && (uint64_t)p + len > size) bad = 1;             /* 0x12853 */
+        if (addr < FLASH_WINDOW_IOP) bad = 1;                     /* 0x1286a; 2208 skips the upper bound */
+        if (!bad && !comp_crc_ok(img, h, p)) {                    /* 0x129bb */
+            printf("component at 0x%x (%.4s): checksum mismatch\n", p, h + 0x10);
+            bad = 1;
+        }
+        if (bad) { printf("Invalid Flash Image\n"); return -1; }
+        comp_t c = { p, ho, addr, len, addr - FLASH_WINDOW_IOP, "" };
+        memcpy(c.name, h + 0x10, 4);
+        if (name_is(h, "APP ") && le32(h + 0x2c)) {     /* 0x121c0 -> 0x13cb1 */
+            printf("APP component has a secondary iMR image (hdr+0x2c = 0x%x); megarec 0x13cb1 is not ported\n",
+                   le32(h + 0x2c));
+            return -1;
+        }
+        if (flash_size) {                                         /* 0x11f05 */
+            if (c.off > flash_size) {
+                if (name_is(h, "BTBL") || name_is(h, "BOOT")) c.off %= flash_size;
+                else {
+                    printf("\nInvalid Flash Image. flashOffset: %x, flash_part_size: %x\n", c.off, flash_size);
+                    return -1;
+                }
+            }
+            if ((uint64_t)c.off + len > flash_size) {             /* extra check, megarec has none */
+                printf("component %.4s 0x%x+0x%x runs past the %u-byte flash; refusing\n", c.name, c.off, len, flash_size);
+                return -1;
+            }
+        }
+        if (verbose)
+            printf("  component %-4s file 0x%07x hdr+0x%04x  IOP 0x%08x  flash 0x%07x  len 0x%06x  %s\n",
+                   c.name, p, ho - p, addr, c.off, len, le32(h + 0x30) == SIG_FEXP ? "FEXP crc@hdr+0x38" : "crc@end");
+        if (n < max) out[n] = c;
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+/* image problems exit 2 like other "nothing done" refusals */
+#define img_die(...) do { printf(__VA_ARGS__); printf("; image rejected, nothing done\n"); exit(2); } while (0)
+
+static uint8_t *load_image(const char *file, uint32_t *size)
+{
+    int fd = open(file, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) img_die("Opening image file %s failed", file);
+    if (st.st_size <= 0 || st.st_size > 0x4000000) img_die("image %s: bad size", file);
+    if (st.st_size & 0xffff) img_die("Image file %s size is not multiple of 64KB", file);   /* 0x123a1 */
+    uint8_t *b = malloc(st.st_size);
+    if (!b || read(fd, b, st.st_size) != st.st_size) img_die("Loading image file %s into memory failed", file);
+    close(fd);
+    *size = st.st_size;
+    return b;
+}
+
+/* 0x112a6, AMD command set 2: one 0x400-byte chunk, 16-bit words */
+static int program_chunk(uint32_t dst, const uint8_t *src)
+{
+    const uint32_t mask = FL_WIDTH > 1 ? 0xfffe : 0xffff;
+    int err = 0;
+    for (uint32_t i = 0; i < 0x400; i += FL_WIDTH) {
+        uint32_t val = src[i] | (src[i + 1] << 8);
+        if (val == 0xffff) continue;                     /* 0x11725: erased value, skip */
+        cmd(0xaaa & mask, 0xaa);
+        cmd(0x555 & mask, 0x55);
+        cmd(0xaaa & mask, 0xa0);
+        fl_wr(FL_WIDTH, dst + i, val);
+        int r = toggle_wait(dst + i, TIMEOUT_MS);
+        if (r) {
+            cmd(0, 0xf0);
+            uint32_t rb = fl_rd(FL_WIDTH, dst + i);
+            if (rb != val) {
+                printf("flashAddr %x, Written Data %x, Read Data %x\n", dst + i, val, rb);
+                err = r;
+                break;
+            }
+        }
+        cmd(0, 0xf0);
+    }
+    cmd(0, 0xf0);
+    return err;
+}
+
+/* 0x11f05 -> 0x11bda (cleanflash: [0x32940] = 2, so no per-component erase) */
+static int program_component(const uint8_t *img, const comp_t *c)
+{
+    printf("\nCurrently flashing component = %s", c->name);
+    reg_wr(REG_WIN_HI, 0);
+    reg_wr(REG_WIN_BASE, FLASH_WINDOW_IOP);
+    msleep(300);
+    printf("\nProgramming Flash....\n");
+    const uint8_t *src = img + c->p;
+    int last = -1;
+    for (uint32_t done = 0; done < c->len; done += 0x400) {
+        int pct = (int)(done / (c->len / 10)) * 10;
+        if (pct != last) { printf(" Completed: %d%% \r", pct); fflush(stdout); last = pct; }
+        int err = program_chunk(c->off + done, src + done);
+        if (err) return err;
+    }
+    printf(" Completed: 100%% \n");
+    printf("Verifying the Flashed Data...\n");
+    for (uint32_t i = 0; i < c->len; i++) {
+        uint8_t got = fl_rd(1, c->off + i);
+        if (got != src[i]) {
+            printf("Verify failed\n");
+            printf("Address %x, Flash Address %x, Expected data %x, Read data %x\n", c->p + i, c->off + i, src[i], got);
+            return 6;
+        }
+    }
+    printf("component %s verified (%u bytes)\n", c->name, c->len);
+    return 0;
+}
+
+static int do_imageinfo(const char *file)
+{
+    uint32_t size;
+    uint8_t *img = load_image(file, &size);
+    comp_t comps[64];
+    printf("image %s: %u bytes\n", file, size);
+    int n = image_walk(img, size, 0, comps, 64, 1);
+    if (n < 0) return 2;
+    uint32_t hi = 0;
+    for (int i = 0; i < n && i < 64; i++) if (comps[i].off + comps[i].len > hi) hi = comps[i].off + comps[i].len;
+    printf("%d components, all checksums OK; highest flash offset used 0x%x (needs a %u MB chip)\n", n, hi, (hi + 0xfffff) >> 20);
+    free(img);
+    return 0;
+}
+
 static int do_dump(const char *file)
 {
     uint32_t size = cfi_size();
@@ -493,21 +717,27 @@ static void usage(const char *a)
     fprintf(stderr,
         "usage: %s <pci> identify               CFI query (writes window regs + CFI/reset commands only)\n"
         "       %s <pci> dump <file>            identify, then read the whole chip to a new file\n"
-        "       %s <pci> cleanflash ERASE       = megarec -cleanflash <n> (no image): ERASES THE FLASH\n"
+        "       %s <pci> cleanflash ERASE [image] = megarec -cleanflash <n> [image]: ERASES THE FLASH, then programs image\n"
+        "       %s imageinfo <image>             parse an image the way megarec does (no device)\n"
         "options after the op: --i2o | --fusion (= megarec -i2o/-fusion), --trace, --trace-reads\n"
-        "Only 1000:005b subsystem 1028:1f35 with no driver bound is accepted.\n"
-        "Not ported: m0flash, cleanflash <image>, readspd, writespd, readsbr/writesbr (use lsirec-bs), recover.\n",
-        a, a, a);
+        "Only 1000:005b or 1000:0087, subsystem 1028:1f35, with no driver bound is accepted.\n"
+        "Not ported: m0flash, Intel command sets, readspd, writespd, readsbr/writesbr (use lsirec-bs), recover.\n",
+        a, a, a, a);
 }
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "imageinfo")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return do_imageinfo(argv[2]);
+    }
     if (argc < 3) { usage(argv[0]); return 1; }
-    const char *pci = argv[1], *op = argv[2], *arg = NULL;
+    const char *pci = argv[1], *op = argv[2], *arg = NULL, *image = NULL;
     int i = 3;
     if (!strcmp(op, "dump") || !strcmp(op, "cleanflash")) {
         if (argc < 4) { usage(argv[0]); return 1; }
         arg = argv[i++];
+        if (!strcmp(op, "cleanflash") && i < argc && strncmp(argv[i], "--", 2)) image = argv[i++];
     } else if (strcmp(op, "identify")) { usage(argv[0]); return 1; }
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--i2o")) mode_override = 1;
@@ -517,10 +747,20 @@ int main(int argc, char **argv)
         else { usage(argv[0]); return 1; }
     }
     if (!strcmp(op, "cleanflash") && strcmp(arg, "ERASE")) {
-        fprintf(stderr, "cleanflash needs the literal argument ERASE. Image programming is not ported.\n");
+        fprintf(stderr, "cleanflash needs the literal argument ERASE.\n");
         return 1;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    uint8_t *img = NULL;
+    uint32_t img_size = 0;
+    comp_t comps[64];
+    int ncomp = 0;
+    if (image) {          /* parse before touching the device */
+        img = load_image(image, &img_size);
+        printf("image %s: %u bytes\n", image, img_size);
+        ncomp = image_walk(img, img_size, 0, comps, 64, 1);
+        if (ncomp <= 0 || ncomp > 64) { printf("image rejected; nothing done\n"); return 2; }
+    }
     dev_open(pci);
     if (!strcmp(op, "cleanflash")) {
         uint32_t r = prepare();
@@ -532,9 +772,29 @@ int main(int argc, char **argv)
     if (!strcmp(op, "identify")) { printf("identify done; flash contents unchanged\n"); return 0; }
     if (!strcmp(op, "dump")) return do_dump(arg);
     if (cfi_cmdset() != 2) { printf("command set 0x%04x erase is not ported; nothing erased\n", cfi_cmdset()); return 2; }
+    if (img && image_walk(img, img_size, cfi_size(), comps, 64, 0) != ncomp) {
+        printf("image does not fit this %u-byte flash; nothing erased\n", cfi_size());
+        return 2;
+    }
     err = erase_chip();
     if (err) return 3;
-    printf("cleanflash done (no image programmed)\n");
+    if (img) {
+        printf("Flashing Image. Please wait...\n");
+        for (int k = 0; k < ncomp; k++) {
+            err = program_component(img, &comps[k]);
+            if (err) {
+                printf("\nFlashing image failed (component %s, code %d). Flash is now partly programmed.\n",
+                       comps[k].name, err);
+#ifdef MEGAREC_SIM
+                sim_report();
+#endif
+                return 4;
+            }
+        }
+        printf("\ncleanflash done: %d components programmed and verified\n", ncomp);
+    } else {
+        printf("cleanflash done (no image programmed)\n");
+    }
 #ifdef MEGAREC_SIM
     sim_report();
 #endif

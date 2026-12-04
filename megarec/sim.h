@@ -3,11 +3,15 @@
  * Models: BAR1 registers (window latch at 0x1030, enable bit 0x1038, OIM probe
  * at 0x34, MPI2 diag/RW at 0x04-0x18) and an AMD command set (0x0002) x16 NOR
  * chip addressed in bytes through a 256 KB window, with CFI at word 0x55.
- * Geometry: region 0 = 8 x 8 KB, region 1 = 31 x 64 KB (2 MB).
- * SIM_FAIL=nocfi makes the chip ignore 0x98; SIM_FAIL=nolatch makes 0x1030 stick.
+ * Geometry: region 0 = 8 x 8 KB, region 1 = 64 KB blocks; total 2 MB, or
+ * SIM_SIZE_MB (2..32). Word program (AA 55 A0, data) ANDs into the array.
+ * SIM_FAIL=nocfi makes the chip ignore 0x98; SIM_FAIL=nolatch makes 0x1030 stick;
+ * SIM_FAIL=noprogram drops programmed data (verify must fail).
+ * SIM_FINAL=<file> writes the final array to a new file.
  */
 #define SIM_WIN   0x40000u
-#define SIM_SIZE  0x200000u
+static uint32_t SIM_SIZE = 0x200000u;
+static int sim_noprogram;
 
 static uint32_t sim_regs[0x4000 / 4];
 static uint8_t *sim_mem;
@@ -17,7 +21,7 @@ static int sim_busy;       /* status reads left during erase */
 static uint32_t sim_erase_lo, sim_erase_len;
 static uint8_t sim_tog;
 static int sim_nocfi, sim_nolatch;
-static unsigned long sim_erases;
+static unsigned long sim_erases, sim_programs;
 static uint32_t sim_iop[2];
 
 static uint8_t sim_cfi_byte(uint32_t word)
@@ -29,11 +33,14 @@ static uint8_t sim_cfi_byte(uint32_t word)
         t[0x10] = 'Q'; t[0x11] = 'R'; t[0x12] = 'Y';
         t[0x13] = 0x02; t[0x14] = 0x00;        /* AMD standard */
         t[0x15] = 0x40;
-        t[0x27] = 21;                          /* 2 MB */
+        uint32_t blocks = (SIM_SIZE - 0x10000) / 0x10000 - 1;
+        int lg = 0;
+        while ((1u << lg) < SIM_SIZE) lg++;
+        t[0x27] = lg;
         t[0x28] = 0x02;                        /* x8/x16 */
         t[0x2c] = 2;
         t[0x2d] = 7;  t[0x2e] = 0; t[0x2f] = 0x20; t[0x30] = 0x00;   /* 8 x 8K */
-        t[0x31] = 30; t[0x32] = 0; t[0x33] = 0x00; t[0x34] = 0x01;   /* 31 x 64K */
+        t[0x31] = blocks & 0xff; t[0x32] = blocks >> 8; t[0x33] = 0x00; t[0x34] = 0x01;   /* N x 64K */
     }
     return word < sizeof t ? t[word] : 0;
 }
@@ -55,7 +62,7 @@ static uint8_t sim_rd8(uint32_t off)
     if (sim_busy) {
         uint8_t s = 0x08 | sim_tog;            /* DQ7=0, DQ6 toggles, DQ3 set */
         sim_tog ^= 0x40;
-        if (--sim_busy == 0) {
+        if (--sim_busy == 0 && sim_erase_len) {
             memset(sim_mem + sim_erase_lo, 0xff, sim_erase_len);
             sim_erases++;
         }
@@ -77,13 +84,23 @@ static void sim_fl_wr(int w, uint32_t local, uint32_t v)
 {
     uint32_t off = sim_chip_off(local), word = off >> 1;
     uint8_t b = v & 0xff;
-    (void)w;
+    if (sim_cyc == 6) {                         /* program data */
+        sim_cyc = 0;
+        if (!sim_noprogram && off < SIM_SIZE) {
+            sim_mem[off] &= v & 0xff;
+            if (w > 1 && off + 1 < SIM_SIZE) sim_mem[off + 1] &= (v >> 8) & 0xff;
+        }
+        sim_programs++;
+        sim_busy = 2;
+        sim_erase_len = 0;
+        return;
+    }
     if (b == 0xf0 || b == 0xff) { sim_state = 0; sim_cyc = 0; return; }
     if (b == 0x98 && word == 0x55 && !(off & 1) && !sim_nocfi) { sim_state = 1; return; }
     switch (sim_cyc) {
     case 0: case 3: sim_cyc = (word == 0x555 && b == 0xaa) ? sim_cyc + 1 : 0; break;
     case 1: case 4: sim_cyc = (word == 0x2aa && b == 0x55) ? sim_cyc + 1 : 0; break;
-    case 2: sim_cyc = (word == 0x555 && b == 0x80) ? 3 : 0; break;
+    case 2: sim_cyc = (word == 0x555 && b == 0x80) ? 3 : (word == 0x555 && b == 0xa0) ? 6 : 0; break;
     case 5:
         if (b == 0x30) {
             sim_erase_lo = sim_sector_of(off, &sim_erase_len);
@@ -116,6 +133,13 @@ static void sim_init(void)
     const char *f = getenv("SIM_FAIL");
     sim_nocfi = f && !strcmp(f, "nocfi");
     sim_nolatch = f && !strcmp(f, "nolatch");
+    sim_noprogram = f && !strcmp(f, "noprogram");
+    const char *mb = getenv("SIM_SIZE_MB");
+    if (mb) {
+        int m = atoi(mb);
+        if (m < 2 || m > 32) die("SIM_SIZE_MB must be 2..32");
+        SIM_SIZE = (uint32_t)m << 20;
+    }
     sim_mem = malloc(SIM_SIZE);
     if (!sim_mem) die("malloc");
     for (uint32_t i = 0; i < SIM_SIZE; i++) sim_mem[i] = (uint8_t)(i * 7 + 3);
@@ -127,7 +151,13 @@ static void sim_report(void)
 {
     uint32_t bad = 0;
     for (uint32_t i = 0; i < SIM_SIZE; i++) bad += sim_mem[i] != 0xff;
-    printf("SIM: %lu sector erases, %u non-0xFF bytes left\n", sim_erases, bad);
+    printf("SIM: %lu sector erases, %lu word programs, %u non-0xFF bytes\n", sim_erases, sim_programs, bad);
+    const char *f = getenv("SIM_FINAL");
+    if (f) {
+        int fd = open(f, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd < 0 || write(fd, sim_mem, SIM_SIZE) != (ssize_t)SIM_SIZE) die("SIM_FINAL %s", f);
+        close(fd);
+    }
 }
 
 #define B_REG_RD sim_reg_rd

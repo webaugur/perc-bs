@@ -61,7 +61,58 @@ PINNED = [
     (0x14ae4, "8b4010", "fusion RW data at 0x10"),
     (0x172e0, "80781003", "-readsbr: revision >= 3 ..."),
     (0x172e6, "c745f400020000", "... -> 512 bytes"),
+    # image walk 0x1234f
+    (0x123a1, "f745dcffff0000", "image size must be a multiple of 64 KB"),
+    (0x12467, "8145e800000100", "no header here: step 64 KB"),
+    (0x12476, "81783046455850", "hdr+0x30 == 'FEXP' ..."),
+    (0x12482, "80783c00", "... and hdr+0x3c != 0: skip non-controller component"),
+    (0x124c6, "81bdccfeffff32323038", "signature '2208'"),
+    (0x12843, "f785e4feffffffff0100", "2208 component length must be a multiple of 128 KB"),
+    (0x101c0, "0fb78028230000", "header offset table {0,0x20,0x2020,0xff80} (0x32328)"),
+    (0x101e5, "3b82dc200000", "signature table (0x320dc)"),
+    (0x10048, "3345f4", "CRC-32: index = byte ^ crc"),
+    (0x10059, "8b8033240000", "CRC-32 table at 0x32433"),
+    # component program 0x11f05 / 0x11bda
+    (0x12039, "f775e8", "BTBL/BOOT: offset %= flash size"),
+    (0x121d7, "83782c00", "APP: hdr+0x2c != 0 -> secondary iMR (not ported, refused)"),
+    (0x162d4, "c6054029000002", "cleanflash sets [0x32940] = 2 ..."),
+    (0x11cbb, "803d4029000002", "... so 0x11bda skips the per-component erase"),
+    (0x11dca, "c745a400400000", "program chunk 0x4000 (Intel cmdset 1, not ported)"),
+    (0x11dd3, "c745a400040000", "program chunk 0x400 (AMD)"),
+    (0x11ead, "3a45f4", "verify: byte compare flash vs image"),
+    # AMD word program 0x11695 (inside 0x112a6)
+    (0x116b7, "c78574fffffffeff0000", "address mask 0xfffe"),
+    (0x116e0, "817dec00040000", "loop over 0x400 bytes"),
+    (0x11739, "b8aa0a0000", "unlock address 0xaaa"),
+    (0x117a9, "b855050000", "unlock address 0x555 (word) = 0x554 bytes"),
+    (0x11840, "c78548ffffffa0000000", "program command 0xa0"),
+    (0x118cf, "ba204e0000", "toggle wait 20000"),
+    (0x1191f, "c78530fffffff0000000", "reset 0xf0 after each word"),
 ]
+# Data object (0x30000): file offset = address - DATA_DELTA
+DATA_DELTA = 0x19B84
+PINNED_DATA = [
+    (0x320dc, b"DOB2P471P511P518P523VRD1VRD21078DOB1LIN1PDRBEVRS2108SKIN22083108", "signature table"),
+    (0x32328, bytes.fromhex("000020002020 80ff".replace(" ", "")), "header offsets"),
+    (0x32433, bytes.fromhex("00000000963007772c610eeeba51099919c46d07"), "CRC-32 0xEDB88320 table"),
+    (0x3215c + 4 * 13, bytes.fromhex("00105b00"), "device list entry 1000:005b"),
+    (0x3215c + 4 * 21, bytes.fromhex("00108700"), "device list entry 1000:0087 (IT SBR)"),
+]
+PINNED += [
+    (0x15178, "668178068000", "device 0x80.. (incl. 0x87 IT) ..."),
+    (0x15183, "668178068f00", "... ..0x8f"),
+    (0x1518e, "668378065b", "and 0x5b"),
+    (0x151a2, "c6401603", "-> type 3 (2208)"),
+]
+ROM = next((p for p in (os.environ.get("PERC_BS_ROM"), os.path.join(KIT, "rom", "BIG710.rom"),
+                        "/tmp/dosfat/BIG710.rom") if p and os.path.isfile(p)), None)
+ROM_SHA = "1a07b5c07f57c5bbb005357077121a6c40fc3368780d7556d519e7d7190db705"
+BIG710 = [  # name, file offset, flash offset, length, FEXP  (parsed, never copied)
+    ("APP ", 0x000000, 0x0800000, 0x200000, False), ("BIOS", 0x200000, 0x0000000, 0x040000, False),
+    ("HIIM", 0x240000, 0x0040000, 0x080000, False), ("PCLI", 0x2c0000, 0x1340000, 0x080000, False),
+    ("CTLR", 0x340000, 0x1200000, 0x080000, False), ("DBMU", 0x3c0000, 0x1ec0000, 0x040000, False),
+    ("NVDT", 0x400000, 0x0f00000, 0x040000, True), ("BTBL", 0x440000, 0x1fc0000, 0x020000, True),
+    ("BOOT", 0x460000, 0x1fe0000, 0x020000, True)]
 
 
 def sim(*args, env=None):
@@ -104,6 +155,9 @@ class TestPinnedInstructions(unittest.TestCase):
             b = bytes.fromhex(hexb)
             off = addr - LE_DELTA
             self.assertEqual(data[off:off + len(b)].hex(), hexb, "0x%05x %s" % (addr, why))
+        for addr, b, why in PINNED_DATA:
+            off = addr - DATA_DELTA
+            self.assertEqual(data[off:off + len(b)], b, "0x%05x %s" % (addr, why))
 
     def test_no_chip_erase_command(self):
         # an AMD chip erase would store 0x10 after the 0x80/0xaa/0x55 prefix; the only
@@ -135,7 +189,8 @@ class TestSim(unittest.TestCase):
     def test_cleanflash_erases_every_sector(self):
         r = sim("cleanflash", "ERASE", "--trace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("SIM: 39 sector erases, 0 non-0xFF bytes left", r.stdout)
+        self.assertIn("SIM: 39 sector erases, 0 word programs, 0 non-0xFF bytes", r.stdout)
+        self.assertIn("cleanflash done (no image programmed)", r.stdout)
         w = flash_writes(r.stderr)
         self.assertEqual(w[:len(IDENTIFY_WRITES)], IDENTIFY_WRITES)
         rest = w[len(IDENTIFY_WRITES):]
@@ -190,6 +245,127 @@ class TestSim(unittest.TestCase):
             self.assertEqual(sim("dump", p).returncode, 1)   # never overwrites
 
 
+def write_fixture(d, mutate=None):
+    import fixture2208
+    data, expected = fixture2208.image()
+    if mutate:
+        data = mutate(bytearray(data))
+    p = os.path.join(d, "fx.bin")
+    with open(p, "xb") as fh:
+        fh.write(data)
+    return p, bytes(data), expected
+
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+@unittest.skipUnless(os.access(SIM, os.X_OK), "run make")
+class TestImage(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self._d = tempfile.TemporaryDirectory()
+        self.d = self._d.name
+
+    def tearDown(self):
+        self._d.cleanup()
+
+    def test_imageinfo_fixture(self):
+        p, _, expected = write_fixture(self.d)
+        r = subprocess.run([SIM, "imageinfo", p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        names = [l.split()[1] for l in r.stdout.splitlines() if l.strip().startswith("component")]
+        self.assertEqual(names, [n.strip() for n, *_ in expected])
+        self.assertIn("Skipping the non-controller component", r.stdout)
+        self.assertIn("4 components, all checksums OK", r.stdout)
+
+    def test_program_and_verify(self):
+        p, data, expected = write_fixture(self.d)
+        final = os.path.join(self.d, "final.bin")
+        r = sim("cleanflash", "ERASE", p, "--trace", env={"SIM_FINAL": final})
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+        self.assertIn("cleanflash done: 4 components programmed and verified", r.stdout)
+        with open(final, "rb") as fh:
+            fl = fh.read()
+        used = bytearray(len(fl))
+        for name, foff, flo, ln in expected:
+            self.assertEqual(fl[flo:flo + ln], data[foff:foff + ln], name)
+            used[flo:flo + ln] = b"\x01" * ln
+        self.assertTrue(all(b == 0xff for b, u in zip(fl, used) if not u))   # XTRA skipped, rest erased
+        w = flash_writes(r.stderr)
+        first = next(i for i, x in enumerate(w) if x == ("W2", 0xaaa, 0xa0))
+        self.assertEqual(w[first - 2:first + 3], [("W2", 0xaaa, 0xaa), ("W2", 0x554, 0x55),
+                                                  ("W2", 0xaaa, 0xa0), ("W2", 0x80000, 0x3232),
+                                                  ("W2", 0, 0xf0)])
+        # erased words (APP 0x1000..0x13ff) are never programmed
+        self.assertFalse(any(0x81000 <= off < 0x81400 for _, off, _ in w))
+        # no erase is issued after programming has started
+        after = w[first:]
+        self.assertFalse(any(after[i:i + 3] == [("W2", 0xaaa, 0xaa), ("W2", 0x554, 0x55), ("W2", 0xaaa, 0x80)]
+                             for i in range(len(after))))
+
+    def test_verify_failure(self):
+        p, _, _ = write_fixture(self.d)
+        r = sim("cleanflash", "ERASE", p, env={"SIM_FAIL": "noprogram"})
+        self.assertEqual(r.returncode, 4)
+        self.assertIn("Verify failed", r.stdout)
+        self.assertIn("Flash is now partly programmed", r.stdout)
+
+    def test_bad_checksum_does_nothing(self):
+        def bad(b):
+            b[0x30000] ^= 1
+            return b
+        p, _, _ = write_fixture(self.d, bad)
+        r = subprocess.run([SIM, "imageinfo", p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Invalid Flash Image", r.stdout + r.stderr)
+        r = sim("cleanflash", "ERASE", p, "--trace")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(flash_writes(r.stderr), [])
+        self.assertNotIn("REG W32", r.stderr)
+
+    def test_not_64k_multiple(self):
+        p, _, _ = write_fixture(self.d, lambda b: b + b"\xff" * 0x100)
+        r = subprocess.run([SIM, "imageinfo", p], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("64KB", r.stdout + r.stderr)
+
+
+@unittest.skipUnless(ROM and os.access(SIM, os.X_OK), "BIG710.rom not found (set PERC_BS_ROM)")
+class TestBig710(unittest.TestCase):
+    def test_layout(self):
+        import hashlib
+        with open(ROM, "rb") as fh:
+            self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), ROM_SHA)
+        r = subprocess.run([SIM, "imageinfo", ROM], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = []
+        for l in r.stdout.splitlines():
+            f = l.split()
+            if f and f[0] == "component":
+                got.append((f[1], int(f[3], 16), int(f[8], 16), int(f[10], 16), "FEXP" in f))
+        self.assertEqual(got, [(n.strip(), a, b, c, e) for n, a, b, c, e in BIG710])
+        self.assertIn("needs a 32 MB chip", r.stdout)
+
+    def test_refused_on_16mb_before_erase(self):
+        r = sim("cleanflash", "ERASE", ROM, "--trace", env={"SIM_SIZE_MB": "16"})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("nothing erased", r.stdout)
+        self.assertFalse(any(v in (0x30, 0x80, 0xa0) for _, _, v in flash_writes(r.stderr)))
+
+    def test_program_32mb_exact(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, open(ROM, "rb") as fh:
+            data = fh.read()
+            final = os.path.join(d, "final.bin")
+            r = sim("cleanflash", "ERASE", ROM, env={"SIM_SIZE_MB": "32", "SIM_FINAL": final})
+            self.assertEqual(r.returncode, 0, r.stdout[-2000:])
+            self.assertIn("9 components programmed and verified", r.stdout)
+            with open(final, "rb") as f2:
+                fl = f2.read()
+            for n, a, b, c, _ in BIG710:
+                self.assertEqual(fl[b:b + c], data[a:a + c], n)
+
+
 @unittest.skipUnless(os.access(HWBIN, os.X_OK), "run make")
 class TestHwBinaryArgs(unittest.TestCase):
     def test_cleanflash_needs_erase_word(self):
@@ -219,8 +395,34 @@ class TestCli(unittest.TestCase):
         for name in ("m0flash", "readspd", "writespd", "recover"):
             self.assertEqual(cli.main([name]), 3)
 
-    def test_cleanflash_image_refused(self):
-        self.assertEqual(cli.main(["cleanflash", "--image", "x.rom", "--dry-run"]), 1)
+    def test_cleanflash_image_missing(self):
+        self.assertEqual(cli.main(["cleanflash", "--image", "/nonexistent/x.rom", "--dry-run"]), 1)
+
+    def test_cleanflash_image_steps(self):
+        steps = cli.cleanflash_steps("0000:06:00.0", "/nonexistent", "TS", None, 2, "/x/BIG710.rom")
+        shows = [s.show for s in steps]
+        self.assertTrue(shows[-1].endswith(" 0000:06:00.0 cleanflash ERASE /x/BIG710.rom"))
+        self.assertEqual(sum(" cleanflash " in s for s in shows), 1)   # BIGD1RVT: one pass
+        self.assertTrue(steps[-1].danger)
+
+    def test_check_image_fixture(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p, _, _ = write_fixture(d)
+            self.assertEqual(cli.check_image(p), p)
+            with self.assertRaises(cli.Abort):
+                cli.check_image(p, require_rom=True)     # not the BIG710 hash
+
+    def test_revert_missing_rom(self):
+        self.assertEqual(cli.main(["revert", "--rom", "/nonexistent/BIG710.rom", "--dry-run"]), 1)
+
+    def test_revert_help(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            cli.main(["revert", "--help"])
+        for opt in ("--rev", "--rom", "--dry-run", "--yes"):
+            self.assertIn(opt, buf.getvalue())
 
     @unittest.skipUnless(os.path.isdir(os.path.join(KIT, "sbr")), "no kit")
     def test_plan_with_cleanflash(self):

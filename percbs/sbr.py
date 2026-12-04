@@ -26,6 +26,11 @@ BLOCK_SIZE = {"D1": 0xE0, "B0": 0x80}
 SBR_SUM = 0x5B
 
 # revision -> IT firmware file in the Fohdeesha Linux ISO /root/H710 (never p16-*)
+# DOS revert image (BIGD1RVT/BIGB0RVT: megarec -cleanflash 0 BIG710.rom)
+ROM_NAME = "BIG710.rom"
+ROM_SHA256 = "1a07b5c07f57c5bbb005357077121a6c40fc3368780d7556d519e7d7190db705"
+ROM_SIZE = 4718592
+
 FIRMWARE = {
     "D1": ("9207-8.bin", "f4d63f00cab79042127b1af8aa09225be6d6f53aa925483f2401fd6c752f4970"),
     "B0": ("9205-8e.bin", "626e7bef909901646f0165fdbd2e3a8ea77d5c7421594926bfdb1374635cdac2"),
