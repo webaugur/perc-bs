@@ -1,0 +1,29 @@
+# build outputs
+/lsirec/lsirec-bs
+*.o
+__pycache__/
+*.pyc
+
+# LSI / Dell firmware and DOS tools: never commit (load from --kit)
+*.bin
+*.rom
+*.ROM
+*.exe
+*.EXE
+p16-*
+9205-8e*
+9207-8*
+BIG710*
+
+# SBR images: templates load from --kit; live dumps are device-specific
+*.sbr
+*.SBR
+sbr-*.bin
+sbr-backup*
+
+# run outputs
+/backups/
+*.typescript
+*.log
+*.sha256
+sas-address-*.txt

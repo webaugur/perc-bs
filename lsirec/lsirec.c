@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -662,57 +663,172 @@ static int do_info(lsi_dev_t *d)
     return 0;
 }
 
-static int do_readsbr(lsi_dev_t *d, const char *filename)
+/*
+ * perc-bs: SBR size is no longer hardcoded to 256 bytes.
+ * Dell PERC H710 D1 SBR images (BIGD1STK.sbr / BIGD1MOD.sbr) are 512 bytes:
+ * two copies of a 0xE0-byte block plus zero padding. B0 images are 256.
+ */
+#define SBR_MAX_SIZE 4096
+
+static int sbr_size_ok(lsi_dev_t *d, long len)
 {
-    uint8_t sbr[256];
+    if (len != 256 && len != 512) {
+        fprintf(stderr, "SBR size %ld not supported (only 256 or 512)\n", len);
+        return 0;
+    }
+    if (d->eep_type != EEPROM_TYPE_16BIT && len > 256) {
+        fprintf(stderr, "EEPROM uses 8-bit addressing; refusing %ld-byte access\n", len);
+        return 0;
+    }
+    return 1;
+}
+
+static long read_sbr_file(const char *filename, uint8_t *buf)
+{
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0) {
+        perror("open SBR file");
+        return -1;
+    }
+    ssize_t n = read(fd, buf, SBR_MAX_SIZE);
+    if (n < 0) {
+        perror("read SBR file");
+        close(fd);
+        return -1;
+    }
+    uint8_t extra;
+    if (read(fd, &extra, 1) != 0) {
+        fprintf(stderr, "SBR file %s is larger than %d bytes\n", filename, SBR_MAX_SIZE);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return n;
+}
+
+static int do_readsbr(lsi_dev_t *d, const char *filename, long len)
+{
+    static uint8_t sbr[SBR_MAX_SIZE];
     int ret;
 
     ret = lsi_i2c_init(d);
     if (ret < 0)
         return ret;
 
-    printf("Reading SBR...\n");
-    ret = lsi_i2c_read_sbr(d, 0, sizeof(sbr), sbr);
+    if (!sbr_size_ok(d, len)) {
+        lsi_i2c_close(d);
+        return -1;
+    }
+
+    printf("Reading SBR (%ld bytes)...\n", len);
+    ret = lsi_i2c_read_sbr(d, 0, len, sbr);
+    lsi_i2c_close(d);
     if (ret < 0)
         return ret;
 
-    int fd = open(filename, O_CREAT|O_WRONLY|O_TRUNC, 0666);
-    ret = write(fd, sbr, sizeof(sbr));
-    if (ret != sizeof(sbr)) {
+    int fd = open(filename, O_CREAT|O_WRONLY|O_TRUNC|O_EXCL, 0644);
+    if (fd < 0) {
+        perror("open output (refusing to overwrite an existing file)");
+        return -1;
+    }
+    ret = write(fd, sbr, len);
+    if (ret != len) {
         perror("write");
+        close(fd);
+        return -1;
+    }
+    if (fsync(fd) < 0) {
+        perror("fsync");
+        close(fd);
         return -1;
     }
     close(fd);
-    printf("SBR saved to %s\n", filename);
+    printf("SBR saved to %s (%ld bytes)\n", filename, len);
 
-    lsi_i2c_close(d);
     return 0;
+}
+
+/* Read back len bytes and compare with buf. 0 = match, 1 = mismatch, <0 error. */
+static int sbr_compare(lsi_dev_t *d, const uint8_t *buf, long len)
+{
+    static uint8_t cur[SBR_MAX_SIZE];
+    int ret = lsi_i2c_read_sbr(d, 0, len, cur);
+    if (ret < 0)
+        return ret;
+    long bad = 0;
+    for (long i = 0; i < len; i++) {
+        if (cur[i] != buf[i]) {
+            if (bad < 16)
+                fprintf(stderr, "  offset 0x%03lx: EEPROM 0x%02x, file 0x%02x\n",
+                        i, cur[i], buf[i]);
+            bad++;
+        }
+    }
+    if (bad) {
+        fprintf(stderr, "SBR differs from file in %ld of %ld bytes\n", bad, len);
+        return 1;
+    }
+    return 0;
+}
+
+static int do_verifysbr(lsi_dev_t *d, const char *filename)
+{
+    static uint8_t sbr[SBR_MAX_SIZE];
+    long len = read_sbr_file(filename, sbr);
+    if (len < 0)
+        return -1;
+
+    int ret = lsi_i2c_init(d);
+    if (ret < 0)
+        return ret;
+    if (!sbr_size_ok(d, len)) {
+        lsi_i2c_close(d);
+        return -1;
+    }
+    printf("Comparing SBR with %s (%ld bytes)...\n", filename, len);
+    ret = sbr_compare(d, sbr, len);
+    lsi_i2c_close(d);
+    if (ret == 0)
+        printf("SBR MATCHES %s\n", filename);
+    else if (ret == 1)
+        printf("SBR DOES NOT MATCH %s\n", filename);
+    return ret;
 }
 
 static int do_writesbr(lsi_dev_t *d, const char *filename)
 {
-    uint8_t sbr[256];
+    static uint8_t sbr[SBR_MAX_SIZE];
     int ret;
+
+    long len = read_sbr_file(filename, sbr);
+    if (len < 0)
+        return -1;
 
     ret = lsi_i2c_init(d);
     if (ret < 0)
         return ret;
 
-    int fd = open(filename, O_RDONLY);
-    ret = read(fd, sbr, sizeof(sbr));
-    if (ret != sizeof(sbr)) {
-        perror("read");
+    if (!sbr_size_ok(d, len)) {
+        lsi_i2c_close(d);
         return -1;
     }
-    close(fd);
 
-    printf("Writing SBR...\n");
-    ret = lsi_i2c_write_sbr(d, 0, sizeof(sbr), sbr);
-    if (ret < 0)
+    printf("Writing SBR (%ld bytes)...\n", len);
+    ret = lsi_i2c_write_sbr(d, 0, len, sbr);
+    if (ret < 0) {
+        lsi_i2c_close(d);
         return ret;
+    }
     printf("SBR written from %s\n", filename);
 
+    printf("Verifying SBR...\n");
+    ret = sbr_compare(d, sbr, len);
     lsi_i2c_close(d);
+    if (ret != 0) {
+        fprintf(stderr, "SBR VERIFY FAILED. Do not reboot or hostboot. Re-run writesbr.\n");
+        return -1;
+    }
+    printf("SBR verify OK\n");
     return 0;
 }
 
@@ -877,6 +993,7 @@ static int do_rescan(lsi_dev_t *d)
 
 static void usage(char *argv0)
 {
+    fprintf(stderr, "lsirec-bs (perc-bs fork of marcan/lsirec)\n");
     fprintf(stderr, "Usage: %s <PCI ID> <operation> [args...]\n", argv0);
     fprintf(stderr, "\n");
     fprintf(stderr, "PCI ID example: 0000:01:00.0\n");
@@ -884,10 +1001,12 @@ static void usage(char *argv0)
     fprintf(stderr, "Supported operations:\n");
     fprintf(stderr, "  info\n");
     fprintf(stderr, "    Print the device state and registers\n");
-    fprintf(stderr, "  readsbr <sbr.bin>\n");
-    fprintf(stderr, "    Read the SBR.\n");
+    fprintf(stderr, "  readsbr <sbr.bin> [256|512]\n");
+    fprintf(stderr, "    Read the SBR (default 256 bytes). Never overwrites a file.\n");
+    fprintf(stderr, "  verifysbr <sbr.bin>\n");
+    fprintf(stderr, "    Compare the SBR with a 256/512-byte file. Writes nothing.\n");
     fprintf(stderr, "  writesbr <sbr.bin>\n");
-    fprintf(stderr, "    Write the SBR.\n");
+    fprintf(stderr, "    Write the SBR (size = file size, 256 or 512), then verify.\n");
     fprintf(stderr, " *reset\n");
     fprintf(stderr, "    Perform a normal adapter reset. This also reloads\n");
     fprintf(stderr, "    the SBR.\n");
@@ -918,30 +1037,66 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    const char *op = argv[2];
+    long len = 256;
+    int nargs = argc - 3;
+
+    /* Validate the operation and its arguments before touching the device. */
+    if (!strcmp(op, "readsbr")) {
+        if (nargs != 1 && nargs != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        if (nargs == 2) {
+            char *end;
+            len = strtol(argv[4], &end, 10);
+            if (*end || (len != 256 && len != 512)) {
+                fprintf(stderr, "readsbr size must be 256 or 512\n");
+                return 1;
+            }
+        }
+    } else if (!strcmp(op, "writesbr") || !strcmp(op, "verifysbr") ||
+               !strcmp(op, "hostboot")) {
+        if (nargs != 1) {
+            usage(argv[0]);
+            return 1;
+        }
+    } else if (!strcmp(op, "info") || !strcmp(op, "reset") || !strcmp(op, "halt") ||
+               !strcmp(op, "unbind") || !strcmp(op, "rescan")) {
+        if (nargs != 0) {
+            usage(argv[0]);
+            return 1;
+        }
+    } else {
+        usage(argv[0]);
+        return 1;
+    }
+
     lsi_dev_t dev;
 
     if (lsi_open(argv[1], &dev))
         return 1;
 
-    if (!strcmp(argv[2], "info")) {
+    if (!strcmp(op, "info"))
         return !!do_info(&dev);
-    } else if (!strcmp(argv[2], "readsbr") && argc == 4) {
-        return !!do_readsbr(&dev, argv[3]);
-    } else if (!strcmp(argv[2], "writesbr") && argc == 4) {
-        return !!do_writesbr(&dev, argv[3]);
-    } else if (!strcmp(argv[2], "reset")) {
-        return !!do_reset(&dev);
-    } else if (!strcmp(argv[2], "halt")) {
-        return !!do_halt(&dev);
-    } else if (!strcmp(argv[2], "hostboot") && argc == 4) {
-        return !!do_hostboot(&dev, argv[3]);
-    } else if (!strcmp(argv[2], "unbind")) {
-        return !!do_unbind(&dev);
-    } else if (!strcmp(argv[2], "rescan")) {
-        return !!do_rescan(&dev);
-    } else {
-        usage(argv[0]);
-        return 1;
+    if (!strcmp(op, "readsbr"))
+        return !!do_readsbr(&dev, argv[3], len);
+    if (!strcmp(op, "verifysbr")) {
+        int r = do_verifysbr(&dev, argv[3]);
+        return r == 0 ? 0 : (r == 1 ? 2 : 1);
     }
-    return 0;
+    if (!strcmp(op, "writesbr"))
+        return !!do_writesbr(&dev, argv[3]);
+    if (!strcmp(op, "reset"))
+        return !!do_reset(&dev);
+    if (!strcmp(op, "halt"))
+        return !!do_halt(&dev);
+    if (!strcmp(op, "hostboot"))
+        return !!do_hostboot(&dev, argv[3]);
+    if (!strcmp(op, "unbind"))
+        return !!do_unbind(&dev);
+    if (!strcmp(op, "rescan"))
+        return !!do_rescan(&dev);
+    usage(argv[0]);
+    return 1;
 }
