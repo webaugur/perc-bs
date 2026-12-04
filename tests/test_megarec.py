@@ -186,6 +186,19 @@ class TestSim(unittest.TestCase):
         self.assertIn("REG W32 0x1034 0x00000000", r.stderr)
         self.assertIn("REG W32 0x1030 0xfe000000", r.stderr)
 
+    def test_prepare_alone_does_not_touch_flash(self):
+        r = sim("prepare", "--trace")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("prepare done; did not CFI, erase, or program", r.stdout)
+        self.assertIn("IOP W32 0xc20c2200", r.stdout)
+        self.assertIn("IOP W32 0xc20c2060 0x00000002", r.stdout)
+        self.assertEqual(flash_writes(r.stderr), [])
+        self.assertNotIn("CFI Query", r.stdout)
+        self.assertNotIn("Flash window:", r.stdout)
+        self.assertNotIn("FL W", r.stderr)
+        self.assertIn("REG W32 0x0014 0xc20c2200", r.stderr)
+        self.assertIn("REG W32 0x0014 0xc20c2060", r.stderr)
+
     def test_cleanflash_erases_every_sector(self):
         r = sim("cleanflash", "ERASE", "--trace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

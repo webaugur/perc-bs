@@ -6,6 +6,7 @@
  *
  * Ported (addresses are megarec.exe code addresses, see megarec/PORTING.md):
  *   identify    0x13af2 -> 0x13709(dl=1): flash BAR, enable, window, CFI query 0x12e0b
+ *   prepare     0x16573 only (the cleanflash step before identify). No window, CFI, erase, or program.
  *   cleanflash  0x173c4 with no image: prepare 0x16573, identify, erase 0x13b34/0x10e11
  *               (AMD command set 0x0002 only)
  *   dump        NOT a megarec operation: read the whole chip through the same
@@ -230,15 +231,19 @@ static uint32_t prepare(void)
         msleep(3000);
     }
     v = iop_rd(0, 0xc20c2200);
+    printf("IOP R32 0xc20c2200 -> 0x%08x\n", v);
     if (v == 0xffffffff) die("Please do a Power Cycle and try the command again.");
     iop_wr(0, 0xc20c2200, v | 0x3371011f);
+    printf("IOP W32 0xc20c2200 0x%08x\n", v | 0x3371011f);
     msleep(300);
-    iop_rd(0, 0xc20c2200);
+    printf("IOP R32 0xc20c2200 -> 0x%08x\n", iop_rd(0, 0xc20c2200));
     msleep(300);
-    iop_rd(0, 0xc20c2060);
+    v = iop_rd(0, 0xc20c2060);
+    printf("IOP R32 0xc20c2060 -> 0x%08x\n", v);
     iop_wr(0, 0xc20c2060, 2);
+    printf("IOP W32 0xc20c2060 0x00000002\n");
     msleep(300);
-    iop_rd(0, 0xc20c2060);
+    printf("IOP R32 0xc20c2060 -> 0x%08x\n", iop_rd(0, 0xc20c2060));
     return 1;
 }
 
@@ -716,13 +721,14 @@ static void usage(const char *a)
 {
     fprintf(stderr,
         "usage: %s <pci> identify               CFI query (writes window regs + CFI/reset commands only)\n"
+        "       %s <pci> prepare                megarec prepare 0x16573 only (diag + IOP 0xc20c2200 / 0xc20c2060). No CFI, erase, or program\n"
         "       %s <pci> dump <file>            identify, then read the whole chip to a new file\n"
         "       %s <pci> cleanflash ERASE [image] = megarec -cleanflash <n> [image]: ERASES THE FLASH, then programs image\n"
         "       %s imageinfo <image>             parse an image the way megarec does (no device)\n"
         "options after the op: --i2o | --fusion (= megarec -i2o/-fusion), --trace, --trace-reads\n"
         "Only 1000:005b or 1000:0087, subsystem 1028:1f35, with no driver bound is accepted.\n"
         "Not ported: m0flash, Intel command sets, readspd, writespd, readsbr/writesbr (use lsirec-bs), recover.\n",
-        a, a, a, a);
+        a, a, a, a, a);
 }
 
 int main(int argc, char **argv)
@@ -738,7 +744,7 @@ int main(int argc, char **argv)
         if (argc < 4) { usage(argv[0]); return 1; }
         arg = argv[i++];
         if (!strcmp(op, "cleanflash") && i < argc && strncmp(argv[i], "--", 2)) image = argv[i++];
-    } else if (strcmp(op, "identify")) { usage(argv[0]); return 1; }
+    } else if (strcmp(op, "identify") && strcmp(op, "prepare")) { usage(argv[0]); return 1; }
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--i2o")) mode_override = 1;
         else if (!strcmp(argv[i], "--fusion")) mode_override = 2;
@@ -762,9 +768,17 @@ int main(int argc, char **argv)
         if (ncomp <= 0 || ncomp > 64) { printf("image rejected; nothing done\n"); return 2; }
     }
     dev_open(pci);
-    if (!strcmp(op, "cleanflash")) {
+    if (!strcmp(op, "prepare") || !strcmp(op, "cleanflash")) {
         uint32_t r = prepare();
-        if (r != 1) { printf("prepare failed (0x%x); nothing erased\n", r); return 2; }
+        if (r != 1) {
+            printf("prepare failed (0x%x); %s\n", r,
+                   !strcmp(op, "prepare") ? "did not CFI, erase, or program" : "nothing erased");
+            return 2;
+        }
+    }
+    if (!strcmp(op, "prepare")) {
+        printf("prepare done; did not CFI, erase, or program\n");
+        return 0;
     }
     int err = flash_open();
     if (err) { printf("Flash is Not Programmable\n"); return 2; }
