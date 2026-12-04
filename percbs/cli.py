@@ -13,6 +13,7 @@ from . import sbr as sbrmod
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LSIREC = os.path.join(REPO, "lsirec", "lsirec-bs")
+MEGAREC = os.path.join(REPO, "megarec", "megarec-bs")
 ME = os.path.join(REPO, "perc-bs")
 
 
@@ -110,6 +111,21 @@ def run_tty(argv, transcript, log=None):
 
 def lsirec_argv(pci, *op):
     return [LSIREC, pci] + list(op)
+
+
+def megarec_argv(pci, *op):
+    return [MEGAREC, pci] + list(op)
+
+
+def need_megarec():
+    if not os.access(MEGAREC, os.X_OK):
+        raise Abort("%s not built. Run: make -C %s" % (MEGAREC, shlex.quote(REPO)))
+
+
+def megarec_sbr_size(revision):
+    """megarec.exe 0x172d7: -readsbr with no byteCount reads 0x200 bytes when the
+    PCI revision (dev+0x10 = config byte 0x08) is >= 3, else 0x100."""
+    return 512 if (revision or 0) >= 3 else 256
 
 
 def need_lsirec():
@@ -259,13 +275,16 @@ def read_sbr(card, path, size, log):
 
 def cmd_probe(args):
     """info + readsbr (512) + sha256 + identify. No halt, no write."""
-    argv = (["--pci", args.pci] if args.pci else []) + ["probe"] + (["--size", str(args.size)] if args.size != 512 else [])
+    argv = (["--pci", args.pci] if args.pci else []) + ["probe"] + (["--size", str(args.size)] if args.size else [])
     need_root(argv)
     need_lsirec()
     card, cards, err = hw.select_card(args.pci)
     if err:
         print_cards(cards)
         raise Abort(err)
+    if not args.size:
+        args.size = megarec_sbr_size(card.revision)
+        print("SBR size %d (megarec -readsbr default for PCI revision %02x)" % (args.size, card.revision or 0))
     kit = hw.Kit(args.kit)
     tpl, terrs = kit.load_templates()
     out = outdir(args)
@@ -319,7 +338,7 @@ def wait_for(card_addr, device_id, driver, seconds, log):
     return c
 
 
-def build_plan(card, kit, rev, resume, out, ts, log):
+def build_plan(card, kit, rev, resume, out, ts, log, cleanflash=False):
     stk = kit.sbr_path(sbrmod.template_name(rev, "STK"))
     mod = kit.sbr_path(sbrmod.template_name(rev, "MOD"))
     size = sbrmod.TEMPLATES[sbrmod.template_name(rev, "STK")][2]
@@ -356,6 +375,10 @@ def build_plan(card, kit, rev, resume, out, ts, log):
     steps.append(Step("Back up the full %d-byte SBR and require an exact %s match"
                       % (size, sbrmod.template_name(rev, want)),
                       shlex.join(lsirec_argv(pci, "readsbr", pre, str(size))), backup_and_match))
+    if cleanflash:
+        if resume:
+            raise Abort("--cleanflash is for the full path (BIGD1CRS order), not --resume")
+        steps += cleanflash_steps(pci, out, ts, log, passes=2)
     steps.append(Step("Halt the IOP (HCB reset, IOC must stay RESET)",
                       shlex.join(lsirec_argv(pci, "halt")),
                       lambda: run(lsirec_argv(pci, "halt"), log, expect="IOC is RESET")))
@@ -442,8 +465,242 @@ def build_plan(card, kit, rev, resume, out, ts, log):
     return steps
 
 
+def cleanflash_steps(pci, out, ts, log, passes):
+    """Fohdeesha BIGD1CRS.bat: 'megarec -cleanflash 0' twice, then -writesbr."""
+    dump = os.path.join(out, "flash-%s-%s-megarec-dump.bin" % (pci.replace(":", "_"), ts))
+    steps = []
+
+    def do_dump():
+        run(megarec_argv(pci, "dump", dump), log, expect="Flash dump saved to")
+        give_to_user(dump)
+        say(log, "flash dump sha256 %s" % sbrmod.sha256(sbrmod.read_bytes(dump)))
+    steps.append(Step("Read the whole flash chip to a file through the flash window (CFI query + reads)",
+                      shlex.join(megarec_argv(pci, "dump", dump)), do_dump))
+    for n in range(1, passes + 1):
+        steps.append(Step("ERASE flash with the Linux port of megarec -cleanflash (no image), pass %d of %d"
+                          % (n, passes),
+                          shlex.join(megarec_argv(pci, "cleanflash", "ERASE")),
+                          lambda: run(megarec_argv(pci, "cleanflash", "ERASE"), log,
+                                      expect="cleanflash done", refuse="Erasing Error"),
+                          danger=True))
+    return steps
+
+
+def unload_unbind_steps(pci, log):
+    steps = []
+
+    def unload():
+        for m in ("megaraid_sas", "mpt3sas"):
+            if hw.module_loaded(m):
+                run(["modprobe", "-r", m], log)
+    steps.append(Step("Unload megaraid_sas and mpt3sas if loaded (only this card uses them)",
+                      "modprobe -r megaraid_sas; modprobe -r mpt3sas", unload))
+
+    def unbind():
+        run(lsirec_argv(pci, "unbind"), log, check=False)
+        if os.path.islink(os.path.join(hw.SYSPCI, pci, "driver")):
+            raise Abort("a kernel driver is still bound to %s" % pci)
+    steps.append(Step("Unbind any kernel driver from the card",
+                      shlex.join(lsirec_argv(pci, "unbind")), unbind))
+    return steps
+
+
+def sbr_match_step(card, kit, rev, kinds, path, log):
+    size = sbrmod.TEMPLATES[sbrmod.template_name(rev, "STK")][2]
+    allowed = [sbrmod.template_name(rev, k) for k in kinds]
+
+    def act():
+        data = read_sbr(card, path, size, log)
+        tpl, _ = kit.load_templates()
+        info = sbrmod.identify(data, tpl)
+        say(log, sbrmod.describe(info))
+        if info["match"] not in allowed:
+            raise Abort("current SBR is not %s (rev %s); nothing written. Stop." % (" or ".join(allowed), rev))
+    return Step("Back up the full %d-byte SBR and require an exact %s match" % (size, " or ".join(allowed)),
+                shlex.join(lsirec_argv(card.addr, "readsbr", path, str(size))), act)
+
+
+def gate_card(args, rev=None):
+    """Refusals shared by the megarec ports: target subsystem only (select_card),
+    exactly one LSI device, no block devices, card revision sanity for rev."""
+    cards = hw.lsi_cards()
+    card, _, err = hw.select_card(args.pci)
+    if err:
+        print_cards(cards)
+        raise Abort(err)
+    if len(cards) != 1:
+        print_cards(cards)
+        raise Abort("exactly one LSI device must be in the machine. Remove the others.")
+    if card.device != hw.DEV_MEGARAID:
+        raise Abort("%s is 1000:%04x; the megarec ports only drive the SAS2208 MegaRAID personality 1000:005b"
+                    % (card.addr, card.device))
+    blk = hw.block_devices_on(card.addr)
+    if blk:
+        raise Abort("block devices attached through %s: %s" % (card.addr, " ".join(blk)))
+    if hw.lockdown() not in ("none",):
+        raise Abort("kernel lockdown is [%s]; sysfs BAR access will be refused" % hw.lockdown())
+    if rev == "B0" and card.revision == 0x05:
+        print("note: PCI revision 05; this card's SBR identified as D1. The SBR match step decides.")
+    return card
+
+
+def run_plan(args, card, steps, want, hint_argv, logname, footer=None):
+    for i, s in enumerate(steps, 1):
+        print("%2d. %s%s\n      %s" % (i, "[CHANGES CARD] " if s.danger else "", s.title, s.show))
+    if footer:
+        print(footer)
+    if args.dry_run:
+        print("\nDRY RUN: nothing was executed.")
+        return 0
+    need_root(hint_argv)
+    need_lsirec()
+    need_megarec()
+    if not args.yes:
+        got = input("\nType exactly '%s' to start: " % want)
+        if got.strip() != want:
+            raise Abort("confirmation did not match; nothing executed")
+    return True
+
+
+def cmd_flash_id(args):
+    """Read-only CFI identify through the megarec flash window."""
+    argv = (["--pci", args.pci] if args.pci else []) + ["flash-id"]
+    card = gate_card(args)
+    print("Will run: " + shlex.join(megarec_argv(card.addr, "identify")))
+    print("Writes: BAR1 0x1038 |= 1, 0x1034 = 0, 0x1030 = flash window; flash commands "
+          "0xFF/0xF0 (reset) and 0x98 (CFI query). Flash contents are not changed.")
+    if os.path.islink(os.path.join(hw.SYSPCI, card.addr, "driver")):
+        raise Abort("driver %s is bound to %s. Unbind first:\n  sudo %s"
+                    % (card.driver, card.addr, shlex.join(lsirec_argv(card.addr, "unbind"))))
+    need_root(argv)
+    need_megarec()
+    out = outdir(args)
+    log = Log(os.path.join(out, "flash-id-%s.log" % stamp()))
+    r = run(megarec_argv(card.addr, "identify"), log, check=False)
+    say(log, "Log: " + log.path)
+    return r.returncode
+
+
+def cmd_flash_dump(args):
+    argv = (["--pci", args.pci] if args.pci else []) + ["flash-dump"]
+    card = gate_card(args)
+    if os.path.islink(os.path.join(hw.SYSPCI, card.addr, "driver")):
+        raise Abort("driver %s is bound to %s. Unbind first:\n  sudo %s"
+                    % (card.driver, card.addr, shlex.join(lsirec_argv(card.addr, "unbind"))))
+    need_root(argv)
+    need_megarec()
+    out = outdir(args)
+    ts = stamp()
+    log = Log(os.path.join(out, "flash-dump-%s.log" % ts))
+    path = os.path.join(out, "flash-%s-%s-megarec-dump.bin" % (card.addr.replace(":", "_"), ts))
+    run(megarec_argv(card.addr, "dump", path), log, expect="Flash dump saved to")
+    give_to_user(path)
+    say(log, "sha256 %s  %s" % (sbrmod.sha256(sbrmod.read_bytes(path)), path))
+    return 0
+
+
+def cmd_cleanflash(args):
+    if args.image:
+        raise Abort("cleanflash with an image (erase + program) is not ported: megarec's image parser "
+                    "(0x1234f) and program/verify path were not verified. Nothing done.")
+    rev = args.rev
+    argv = (["--pci", args.pci] if args.pci else []) + ["cleanflash", "--rev", rev,
+                                                      "--passes", str(args.passes), "--yes"]
+    kit = hw.Kit(args.kit)
+    card = gate_card(args, rev)
+    tpl, terrs = kit.load_templates()
+    if terrs:
+        raise Abort("kit SBR templates: " + "; ".join(terrs))
+    out = os.path.abspath(os.path.expanduser(args.out))
+    ts = stamp()
+    pci = card.addr
+    size = sbrmod.TEMPLATES[sbrmod.template_name(rev, "STK")][2]
+    pre = os.path.join(out, "sbr-%s-%s-precleanflash-%d.bin" % (pci.replace(":", "_"), ts, size))
+
+    def plan(log):
+        return (unload_unbind_steps(pci, log)
+                + [sbr_match_step(card, kit, rev, ("STK", "MOD"), pre, log)]
+                + cleanflash_steps(pci, out, ts, log, args.passes))
+    print("perc-bs cleanflash plan: %s  rev %s" % (pci, rev))
+    print("card: " + card.summary())
+    want = "CLEANFLASH %s %s" % (rev, pci)
+    ok = run_plan(args, card, plan(None), want, argv, "cleanflash",
+                  "After this the card has NO firmware in flash. Continue with: "
+                  + sudo_hint(["flash", "--rev", rev, "--sas-address", "<16 hex>"]))
+    if ok is not True:
+        return ok
+    outdir(args)
+    log = Log(os.path.join(out, "cleanflash-%s.log" % ts))
+    steps = plan(log)
+    for i, s in enumerate(steps, 1):
+        say(log, "\n== step %d/%d: %s" % (i, len(steps), s.title))
+        s.action()
+    say(log, "cleanflash finished. Log: " + log.path)
+    return 0
+
+
+def cmd_writesbr(args):
+    rev = args.rev
+    kit = hw.Kit(args.kit)
+    tpl, terrs = kit.load_templates()
+    if terrs:
+        raise Abort("kit SBR templates: " + "; ".join(terrs))
+    path = os.path.abspath(args.file)
+    info = sbrmod.identify(sbrmod.read_bytes(path), tpl)
+    print(sbrmod.describe(info))
+    if not info["match"] or info["rev"] != rev:
+        raise Abort("writesbr only writes a file that exactly equals a %s template "
+                    "(BIG%sSTK.sbr or BIG%sMOD.sbr)" % (rev, rev, rev))
+    argv = (["--pci", args.pci] if args.pci else []) + ["writesbr", "--rev", rev, "--file", path, "--yes"]
+    card = gate_card(args, rev)
+    out = os.path.abspath(os.path.expanduser(args.out))
+    ts = stamp()
+    pci = card.addr
+    pre = os.path.join(out, "sbr-%s-%s-prewrite-%d.bin" % (pci.replace(":", "_"), ts, info["size"]))
+
+    def plan(log):
+        return (unload_unbind_steps(pci, log)
+                + [sbr_match_step(card, kit, rev, ("STK", "MOD"), pre, log),
+                   Step("Halt the IOP (HCB reset, IOC must stay RESET)", shlex.join(lsirec_argv(pci, "halt")),
+                        lambda: run(lsirec_argv(pci, "halt"), log, expect="IOC is RESET")),
+                   Step("WRITE SBR %s with read-back verify" % os.path.basename(path),
+                        shlex.join(lsirec_argv(pci, "writesbr", path)),
+                        lambda: run(lsirec_argv(pci, "writesbr", path), log, expect="SBR verify OK"), danger=True),
+                   Step("Verify SBR again", shlex.join(lsirec_argv(pci, "verifysbr", path)),
+                        lambda: run(lsirec_argv(pci, "verifysbr", path), log, expect="SBR MATCHES"))])
+    print("perc-bs writesbr plan: %s  rev %s  file %s" % (pci, rev, info["match"]))
+    want = "WRITESBR %s %s" % (rev, pci)
+    ok = run_plan(args, card, plan(None), want, argv, "writesbr")
+    if ok is not True:
+        return ok
+    outdir(args)
+    log = Log(os.path.join(out, "writesbr-%s.log" % ts))
+    steps = plan(log)
+    for i, s in enumerate(steps, 1):
+        say(log, "\n== step %d/%d: %s" % (i, len(steps), s.title))
+        s.action()
+    say(log, "writesbr finished. Log: " + log.path)
+    return 0
+
+
+NOT_PORTED = {
+    "m0flash": "megarec -m0flash parses the image into components (0x1234f: 64 KB multiple, BTBL/APP, "
+               "checkwords) and programs with AMD 0xA0 or Intel 0xE8/0x40 sequences; that path was not "
+               "verified end to end, so it is not ported. Use the lsiutil path (flash) or DOS.",
+    "readspd": "megarec -readspd/-writespd use an I2C engine that was not reversed. Not ported.",
+    "writespd": "megarec -readspd/-writespd use an I2C engine that was not reversed. Not ported.",
+    "recover": "megarec -recover (SBR then flash recovery with the jumper procedure) was not reversed. Not ported.",
+}
+
+
+def cmd_not_ported(args):
+    print("NOT PORTED: " + NOT_PORTED[args.cmd])
+    return 3
+
+
 def cmd_flash(args):
-    argv = (["--pci", args.pci] if args.pci else []) + ["flash"] + (["--resume"] if args.resume else [])
+    argv = (["--pci", args.pci] if args.pci else []) + ["flash"] + (["--resume"] if args.resume else []) \
+        + (["--cleanflash"] if args.cleanflash else [])
     kit = hw.Kit(args.kit)
     cards = hw.lsi_cards()
     card, _, err = hw.select_card(args.pci)
@@ -466,7 +723,9 @@ def cmd_flash(args):
     errs, warns = preflight(card, kit, rev, for_hostboot=True)
     out = os.path.abspath(os.path.expanduser(args.out))
     ts = stamp()
-    steps = build_plan(card, kit, rev, args.resume, out, ts, None)
+    if args.cleanflash and args.resume:
+        raise Abort("--cleanflash cannot be combined with --resume")
+    steps = build_plan(card, kit, rev, args.resume, out, ts, None, args.cleanflash)
     print("perc-bs flash plan: %s  rev %s  %s" % (card.addr, rev, "RESUME (SBR already MOD)" if args.resume else "FULL"))
     print("card: " + card.summary())
     print("SAS address to restore after reboot: %s" % sas)
@@ -488,7 +747,9 @@ def cmd_flash(args):
     need_lsirec()
     out = outdir(args)
     log = Log(os.path.join(out, "flash-%s.log" % ts))
-    steps = build_plan(card, kit, rev, args.resume, out, ts, log)
+    if args.cleanflash:
+        need_megarec()
+    steps = build_plan(card, kit, rev, args.resume, out, ts, log, args.cleanflash)
     want = "FLASH %s %s" % (rev, card.addr)
     if not args.yes:
         got = input("\nType exactly '%s' to start: " % want)
@@ -610,14 +871,32 @@ def main(argv=None):
     i = sub.add_parser("identify", help="classify an SBR file (no hardware)")
     i.add_argument("file")
     for name in ("probe", "backup"):
-        pr = sub.add_parser(name, help="root: lsirec info + readsbr (512) + sha256 + identify. Writes nothing to the card.")
-        pr.add_argument("--size", type=int, choices=(256, 512), default=512)
+        pr = sub.add_parser(name, help="root: lsirec info + readsbr (megarec default size) + sha256 + identify. Writes nothing to the card.")
+        pr.add_argument("--size", type=int, choices=(256, 512), default=None,
+                        help="default: megarec rule, 512 if PCI revision >= 3 else 256")
     f = sub.add_parser("flash", help="root: full crossflash (default dry-run unless --yes or typed confirmation)")
     f.add_argument("--rev", choices=("D1", "B0"), default="D1")
     f.add_argument("--resume", action="store_true", help="SBR already MOD: hostboot + erase + program only (= D1-H710)")
     f.add_argument("--sas-address", help="16 hex digits to restore after flash (required)")
+    f.add_argument("--cleanflash", action="store_true",
+                   help="BIGD1CRS order: flash dump + Linux megarec cleanflash twice before writesbr")
     f.add_argument("--dry-run", action="store_true")
     f.add_argument("--yes", action="store_true")
+    sub.add_parser("flash-id", help="root: megarec-bs identify (CFI query; changes no flash contents)")
+    sub.add_parser("flash-dump", help="root: read the whole flash chip to a file in --out")
+    c = sub.add_parser("cleanflash", help="root: Linux megarec -cleanflash (no image); ERASES flash")
+    c.add_argument("--rev", choices=("D1", "B0"), default="D1")
+    c.add_argument("--passes", type=int, choices=(1, 2), default=2, help="BIGD1CRS runs it twice")
+    c.add_argument("--image", help="NOT PORTED (refused)")
+    c.add_argument("--dry-run", action="store_true")
+    c.add_argument("--yes", action="store_true")
+    w = sub.add_parser("writesbr", help="root: write an exact kit SBR template (halt + writesbr + verify)")
+    w.add_argument("--rev", choices=("D1", "B0"), default="D1")
+    w.add_argument("--file", required=True)
+    w.add_argument("--dry-run", action="store_true")
+    w.add_argument("--yes", action="store_true")
+    for name in NOT_PORTED:
+        sub.add_parser(name, help="not ported (prints why)")
     s = sub.add_parser("setsas", help="root: sas2flash -o -sasadd after the post-flash reboot")
     s.add_argument("--sas-address", required=True)
     s.add_argument("--dry-run", action="store_true")
@@ -631,7 +910,9 @@ def main(argv=None):
     cmd = args.cmd or "status"
     fn = {"status": cmd_status, "kit": cmd_kit, "identify": cmd_identify, "probe": cmd_probe,
           "backup": cmd_probe, "flash": cmd_flash, "setsas": cmd_setsas, "verify": cmd_verify,
-          "restore-sbr": cmd_restore_sbr}[cmd]
+          "restore-sbr": cmd_restore_sbr, "flash-id": cmd_flash_id, "flash-dump": cmd_flash_dump,
+          "cleanflash": cmd_cleanflash, "writesbr": cmd_writesbr,
+          **{n: cmd_not_ported for n in NOT_PORTED}}[cmd]
     try:
         return fn(args)
     except Abort as e:

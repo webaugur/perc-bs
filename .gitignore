@@ -1,5 +1,7 @@
 # build outputs
 /lsirec/lsirec-bs
+/megarec/megarec-bs
+/megarec/megarec-bs-sim
 *.o
 __pycache__/
 *.pyc

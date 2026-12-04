@@ -1002,7 +1002,8 @@ static void usage(char *argv0)
     fprintf(stderr, "  info\n");
     fprintf(stderr, "    Print the device state and registers\n");
     fprintf(stderr, "  readsbr <sbr.bin> [256|512]\n");
-    fprintf(stderr, "    Read the SBR (default 256 bytes). Never overwrites a file.\n");
+    fprintf(stderr, "    Read the SBR. Default size follows megarec -readsbr (0x172d7):\n");
+    fprintf(stderr, "    512 if PCI revision >= 3, else 256. Never overwrites a file.\n");
     fprintf(stderr, "  verifysbr <sbr.bin>\n");
     fprintf(stderr, "    Compare the SBR with a 256/512-byte file. Writes nothing.\n");
     fprintf(stderr, "  writesbr <sbr.bin>\n");
@@ -1070,6 +1071,28 @@ int main(int argc, char **argv)
     } else {
         usage(argv[0]);
         return 1;
+    }
+
+    if (!strcmp(op, "readsbr") && nargs == 1) {
+        /* megarec.exe 0x172d7: byteCount 0 -> 0x200 if revision >= 3, else 0x100 */
+        char rp[128];
+        unsigned rev = 0;
+        FILE *rf;
+        if (strchr(argv[1], '/') || strlen(argv[1]) > 32) {
+            fprintf(stderr, "bad PCI address\n");
+            return 1;
+        }
+        snprintf(rp, sizeof rp, "/sys/bus/pci/devices/%s/revision", argv[1]);
+        rf = fopen(rp, "r");
+        if (!rf || fscanf(rf, "%x", &rev) != 1) {
+            fprintf(stderr, "cannot read %s; give the size (256 or 512)\n", rp);
+            if (rf)
+                fclose(rf);
+            return 1;
+        }
+        fclose(rf);
+        len = rev >= 3 ? 512 : 256;
+        printf("readsbr: no size given; PCI revision 0x%02x -> %ld bytes (megarec rule)\n", rev, len);
     }
 
     lsi_dev_t dev;
