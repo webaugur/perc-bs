@@ -1,8 +1,10 @@
 # perc-bs: PERC H710 Adapter to LSI IT mode, from Linux
 
+> **WARNING: NO WARRANTY. THIS CAN DESTROY THE CARD AND YOUR DATA.** Provided "AS IS" (see `LICENSE`). Use at your own risk; the authors and contributors are not liable for damage, data loss, or cost. The procedure erases the controller firmware, can permanently brick the card, leave the machine unbootable, destroy RAID metadata, and destroy data on attached disks: disconnect all drives from the card first, and never power off during an erase or program. Unofficial; may void warranty; not affiliated with or endorsed by Dell, LSI, Broadcom, or Fohdeesha. Firmware and tools are **not** in this repository. H710 Adapter D1 only; never the Mini, H710P, H810, or `p16-*`. `BIG710.rom` does not fit a 16 MB chip. Read [`docs/MANUAL.md`](docs/MANUAL.md) (PDF: [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf)) first. It has the full notice, the firmware download and extract steps, and the build.
+
 Crossflash a **Dell PERC H710 Adapter** (full size, LSI SAS2208, PCI `1000:005b`, subsystem `1028:1f35`) to LSI IT firmware from **Ubuntu 26.04**. No FreeDOS, no Legacy Option ROMs, no PERC OROM utility.
 
-It is the Fohdeesha full-size H710 procedure (`BIGD1CRS` + `D1-H710` + `setsas`) done with a patched `lsirec` and the kit's `lsiutil` and `sas2flash`. `megarec/megarec-bs` is a Linux port of the parts of DOS `megarec.exe` that were verified from its disassembly: the flash identify (CFI) and `-cleanflash` with no image. It has run only against a software model, never on the card. `flash --cleanflash` puts it into the Fohdeesha order. See [megarec port](#megarec-port) and [Gaps vs DOS](#gaps-vs-dos).
+It is the Fohdeesha full-size H710 procedure (`BIGD1CRS` + `D1-H710` + `setsas`) done with a patched `lsirec` and the kit's `lsiutil` and `sas2flash`. `megarec/megarec-bs` is a Linux port of the parts of DOS `megarec.exe` that were verified from its disassembly: `prepare`, the flash identify (CFI), `-cleanflash` with and without an image, and `imageinfo`. On the D1 card it was developed on, `prepare`, `identify` (CFI: AMD, 16 MB, 128 x 128 KiB) and the no-image `cleanflash` ran as part of the flash that ended in `0x2214 (IT)`. Image programming (`cleanflash <image>`, `revert`) has run only against a software model. `flash --cleanflash` puts it into the Fohdeesha order. See [megarec port](#megarec-port) and [Gaps vs DOS](#gaps-vs-dos).
 
 **Tower5810's card is D1.** Tonight's 256-byte read is byte-identical to the first 256 bytes of `BIGD1STK.sbr` and does not match `BIGB0STK.sbr`. Use the D1 path (the default). B0 runs only when the full SBR exactly equals `BIGB0STK.sbr`.
 
@@ -18,6 +20,8 @@ make clean
 ```
 
 You need `gcc`, `make`, `python3`, `lspci` (pciutils), `script` (util-linux), and for `kit --extract` also `7z` and `unsquashfs`.
+
+**Manual.** [`docs/MANUAL.md`](docs/MANUAL.md) (and [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf), rebuilt with `make pdf`) covers the notice, build, where to download the Fohdeesha ZIP, extracting the kit step by step, using the kit on another machine, and what has and has not been proven.
 
 ## Kit (not in this repo)
 
@@ -150,7 +154,7 @@ sudo ./perc-bs revert --rev D1              # type: REVERT D1 0000:06:00.0
 
 Then power off completely and boot; the card should come back as 1000:005b. `--rom PATH` picks another copy; it must have the BIG710.rom sha256 (`1a07b5c0…7190db705`). Works from either SBR personality (1000:005b or 1000:0087 IT), like DOS megarec. `--rev B0` = `BIGB0RVT` (same ROM, `BIGB0STK.sbr`).
 
-**Needs a 32 MB flash chip** (BIG710 writes up to 0x1ffffff). Run `sudo ./perc-bs flash-id` first; it must print 33554432 bytes. On a smaller chip `megarec-bs` refuses before erasing.
+**Needs a 32 MB flash chip** (BIG710 writes up to 0x1ffffff). The D1 card this was developed on reports a **16 MB** chip (CFI: 128 x 128 KiB), so `megarec-bs` refuses before erasing and `revert` cannot work on it. Run `sudo ./perc-bs flash-id` first. Do not try to bypass the check. How DOS `BIGD1RVT` copes with such a chip is not established.
 
 If programming fails part way, the flash is partly programmed: **do not power off**; rerun the printed `megarec-bs ... cleanflash ERASE .../BIG710.rom` command, or boot the FreeDOS image and run `BIGD1RVT`.
 
@@ -177,7 +181,9 @@ If programming fails part way, the flash is partly programmed: **do not power of
 
 **Not ported:** `-m0flash` (per-component erase), secondary iMR images, Intel command-set erase/program, FlashId fallback `0x12a31`, `-readspd`/`-writespd`, `-readsbr`/`-writesbr` (use lsirec-bs), and `-recover`.
 
-The port has run only against `megarec-bs-sim` (a register and x16 AMD NOR model). It has never touched this card.
+Unit tests run only against `megarec-bs-sim` (a register and x16 AMD NOR model). On the D1 card, `prepare`, `identify` (CFI) and the no-image `cleanflash` have run on hardware. Image programming has not. On that card `identify` and `dump` alone did not enter CFI; `prepare` first, then `identify`, did.
+
+`megarec/dump-window.py` reads the flash window only (no CFI, erase, or program command): `sudo python3 ./megarec/dump-window.py 0000:06:00.0 OUT.bin [bytes]`. The window must already be enabled by `prepare` or `identify`.
 
 ## Gaps vs DOS
 
@@ -201,4 +207,4 @@ Offsets in a block: `0x12` vendor, `0x14` device, `0x16` class (3 bytes LE), `0x
 
 ## License
 
-perc-bs (including `megarec/`, written from a disassembly, with no LSI code copied) is 2-clause BSD (see `LICENSE`). `lsirec/` is a fork of [marcan/lsirec](https://github.com/marcan/lsirec), 2-clause BSD (see `lsirec/LICENSE`, `lsirec/README.upstream.md`). The `lsiutil` source on the Fohdeesha ISO is marked LSI confidential, so it is **not** included. Use the kit binary.
+perc-bs (including `megarec/`, written from a disassembly, with no LSI code copied) is 2-clause BSD (see `LICENSE`, which carries the warranty disclaimer; the notice at the top of `docs/MANUAL.md` restates it in plain terms and does not change it). `lsirec/` is a fork of [marcan/lsirec](https://github.com/marcan/lsirec), 2-clause BSD (see `lsirec/LICENSE`, `lsirec/README.upstream.md`). The `lsiutil` source on the Fohdeesha ISO is marked LSI confidential, so it is **not** included. Use the kit binary.

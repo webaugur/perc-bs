@@ -1,0 +1,21 @@
+\usepackage{fancyhdr}
+\usepackage{fvextra}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{etoolbox}
+\usepackage[table]{xcolor}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{perc-bs 1.0 Manual}
+\fancyhead[R]{NO WARRANTY. Use at your own risk.}
+\fancyfoot[C]{Page \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\},fontsize=\footnotesize}
+\RecustomVerbatimEnvironment{verbatim}{Verbatim}{breaklines,breakanywhere,fontsize=\footnotesize}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+\newcommand{\tablefs}{\footnotesize}
+\AtBeginEnvironment{longtable}{\tablefs}
+\setcounter{tocdepth}{2}
+\setlength{\emergencystretch}{3em}
+\sloppy
