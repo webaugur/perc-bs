@@ -375,9 +375,9 @@ Not proven on hardware: `megarec-bs cleanflash ERASE <image>` (image programming
 
 SAS cables were attached only after `0x2214 (IT)` was verified. At 18:00:35–18:00:36 on 2026-12-04 the kernel attached two HITACHI `HUS72303CLAR3000` (rev C442) enterprise SAS disks on this adapter (`scsi 8:0:0:0` = `/dev/sdd`, `scsi 8:0:1:0` = `/dev/sde`). Both reported `Unsupported sector size 520`, `Medium format corrupted`, and a capacity of 0.
 
-At 00:41:49 on 2026-12-05, `/dev/sdd` (serial `YXG6YMXK`) reported `5860533168` 512-byte logical blocks (3.00 TB / 2.73 TiB): a capacity change from 0, i.e. it had been reformatted to 512-byte sectors. An ext4 filesystem was then created on it and mounted at 01:36:45. The tool used for that reformat was not recorded in the shell history that was checked; only the kernel's before-and-after state is.
+At 00:41:49 on 2026-12-05, `/dev/sdd` (serial `YXG6YMXK`) reported `5860533168` 512-byte logical blocks (3.00 TB / 2.73 TiB): a capacity change from 0, i.e. it had been reformatted to 512-byte sectors. An ext4 filesystem was then created on it and mounted at 01:36:45. The tool used for that reformat was not recorded in the shell history that was checked; only the kernel's before-and-after state is. `/dev/sdd` is in smoke testing.
 
-A completed reformat of the second disk (`/dev/sde`) was not found in the kernel log: there is no matching capacity-change message for it.
+The second HUS72303CLAR3000 (`/dev/sde`) has not been reformatted yet; it still has 520-byte sectors, and a reformat takes about 7–8 hours.
 
 ## 6.5 Performance
 
