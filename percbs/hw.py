@@ -201,7 +201,7 @@ FREEDOS_ISO = os.path.join(CACHE, "extract", "PERC Mini Crossflashing", "deesh-F
 class Kit:
     """Paths into an extracted Fohdeesha kit.
 
-    Expected (what tonight's extraction produced):
+    Expected layout after kit --extract:
       KIT/kit/root/lsiutil/lsiutil      (Linux ISO /root/lsiutil)
       KIT/kit/root/sas2flash            (Linux ISO /root/sas2flash)
       KIT/kit/root/H710/9207-8.bin      (D1)  9205-8e.bin (B0)

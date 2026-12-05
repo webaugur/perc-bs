@@ -6,7 +6,7 @@ Crossflash a **Dell PERC H710 Adapter** (full size, LSI SAS2208, PCI `1000:005b`
 
 It is the Fohdeesha full-size H710 procedure (`BIGD1CRS` + `D1-H710` + `setsas`) done with a patched `lsirec` and the kit's `lsiutil` and `sas2flash`. `megarec/megarec-bs` is a Linux port of the parts of DOS `megarec.exe` that were verified from its disassembly: `prepare`, the flash identify (CFI), `-cleanflash` with and without an image, and `imageinfo`. On the D1 card it was developed on, `prepare`, `identify` (CFI: AMD, 16 MB, 128 x 128 KiB) and the no-image `cleanflash` ran as part of the flash that ended in `0x2214 (IT)`. Image programming (`cleanflash <image>`, `revert`) has run only against a software model. `flash --cleanflash` puts it into the Fohdeesha order. See [megarec port](#megarec-port) and [Gaps vs DOS](#gaps-vs-dos).
 
-**Tower5810's card is D1.** Tonight's 256-byte read is byte-identical to the first 256 bytes of `BIGD1STK.sbr` and does not match `BIGB0STK.sbr`. Use the D1 path (the default). B0 runs only when the full SBR exactly equals `BIGB0STK.sbr`.
+**Tower5810's card is D1.** A full 512-byte `probe` on 2026-12-04 was an exact match for `BIGD1STK.sbr` and did not match `BIGB0STK.sbr`. Use the D1 path (the default). B0 runs only when the full SBR exactly equals `BIGB0STK.sbr`.
 
 Refused: H710 Mini (`1f37`/`1f38`), H710P (`1f31`/`1f33`/`1f34`), H710 Embedded, H810, any `p16-*` firmware, and any machine with more than one LSI PCI device.
 
@@ -21,7 +21,7 @@ make clean
 
 You need `gcc`, `make`, `python3`, `lspci` (pciutils), `script` (util-linux), and for `kit --extract` also `7z` and `unsquashfs`.
 
-**Manual.** [`docs/MANUAL.md`](docs/MANUAL.md) (and [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf), rebuilt with `make pdf`) covers the notice, build, where to download the Fohdeesha ZIP, extracting the kit step by step, using the kit on another machine, and what has and has not been proven.
+**Manual.** [`docs/MANUAL.md`](docs/MANUAL.md) (and [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf), rebuilt with `make pdf`) covers the notice, build, where to download the Fohdeesha ZIP, extracting the kit step by step, using the kit on another machine, and section 6 (what was tested, the 2026-12-04 flash, and performance).
 
 ## Kit (not in this repo)
 
@@ -101,26 +101,37 @@ Do **not** enable Legacy Option ROMs or Boot List Option Legacy. That path froze
 
 ## Step 4: dry run, then flash
 
+The proven path is `flash --cleanflash` (Fohdeesha `BIGD1CRS` order). That is the path that was used on the tested card.
+
 ```bash
-./perc-bs flash --dry-run --sas-address 500605b0XXXXXXXX
-sudo ./perc-bs flash --sas-address 500605b0XXXXXXXX
+./perc-bs flash --cleanflash --dry-run --sas-address 500605b0XXXXXXXX
+sudo ./perc-bs flash --cleanflash --sas-address 500605b0XXXXXXXX
 ```
 
-The steps, in order. The first point where the card is changed is step 5:
+The typed confirmation is `FLASH D1 0000:06:00.0` (with your PCI address). The steps, in order. The first point where the card is changed is step 5 (the first `megarec-bs cleanflash ERASE`):
 
 1. `modprobe -r megaraid_sas` and `modprobe -r mpt3sas` (only when loaded and bound to nothing else)
 2. `lsirec-bs <pci> unbind`
 3. `lsirec-bs <pci> readsbr backups/sbr-...-preflash-512.bin 512`. Must **exactly** equal `BIGD1STK.sbr`, or the tool stops
-4. `lsirec-bs <pci> halt`. Must print `IOC is RESET`
-5. **`lsirec-bs <pci> writesbr BIGD1MOD.sbr`** (512 bytes, read-back verified), then `verifysbr`
-6. `echo 16 > /proc/sys/vm/nr_hugepages`, then re-check that IOMMU groups are empty
-7. `lsirec-bs <pci> hostboot 9207-8.bin`. Must print `IOC Host Boot successful`
-8. `modprobe mpt3sas` and `lsirec-bs <pci> rescan`. Waits up to 90 s for `1000:0087` bound to `mpt3sas`
-9. `lsiutil -p1 -a 5 -f backups/flash-...-before-erase.bin 46` uploads the whole flash. This is a read, and a failure here does not stop the run
-10. **`lsiutil -p1 -a 3,8, 33`** erases FLASH and the persistent manufacturing pages. If it asks for a board identity filename, press Enter
-11. **`lsiutil -p1 -f 9207-8.bin -y 2`** programs IT firmware. Must print `Verification succeeded`
+4. `megarec-bs <pci> dump backups/flash-...-megarec-dump.bin` (CFI read of the whole chip). If this stops with `CFI Query failed`, nothing has been erased; run `prepare` then `flash-id` (manual section 5.3) and start again
+5. **`megarec-bs <pci> cleanflash ERASE`**, pass 1 of 2 (sector-erases the chip)
+6. **`megarec-bs <pci> cleanflash ERASE`**, pass 2 of 2
+7. `lsirec-bs <pci> halt`. Must print `IOC is RESET`
+8. **`lsirec-bs <pci> writesbr BIGD1MOD.sbr`** (512 bytes, read-back verified)
+9. `lsirec-bs <pci> verifysbr BIGD1MOD.sbr` (second compare)
+10. `echo 16 > /proc/sys/vm/nr_hugepages`
+11. Re-check that IOMMU groups are empty
+12. `lsirec-bs <pci> hostboot 9207-8.bin`. Must print `IOC Host Boot successful`
+13. `modprobe mpt3sas`
+14. `lsirec-bs <pci> rescan`
+15. Wait up to 90 s for `1000:0087` bound to `mpt3sas`
+16. `lsiutil -p1 -a 5 -f backups/flash-...-before-erase.bin 46` uploads the whole flash. This is a read, and a failure here does not stop the run
+17. **`lsiutil -p1 -a 3,8, 33`** erases FLASH and the persistent manufacturing pages. If it asks for a board identity filename, press Enter
+18. **`lsiutil -p1 -f 9207-8.bin -y 2`** programs IT firmware. Must print `Verification succeeded`
 
-Steps 9–11 are the same `lsiutil` calls `D1-H710` makes. lsiutil runs under `script`, so you can answer prompts. A typescript and a log go to `backups/`.
+Steps 16–18 are the same `lsiutil` calls `D1-H710` makes. lsiutil runs under `script`, so you can answer prompts. A typescript and a log go to `backups/`.
+
+Without `--cleanflash`, the tool skips the megarec dump and the two `cleanflash ERASE` passes, so the first change is the SBR write, and it relies on `lsiutil`'s own erase. That shorter path was not the one used on the tested card.
 
 ## Step 5: reboot, SAS address, verify
 
@@ -135,12 +146,18 @@ sudo ./perc-bs verify
 
 ## When a step fails
 
+These numbers are the `--cleanflash` steps above.
+
 | Where | Card state | Do this |
 |-------|-----------|---------|
-| Steps 1–4 | Unchanged (stock SBR, Dell flash) | Fix the cause; rerun |
-| Step 5 verify fails | SBR partly written | Do not reboot. `sudo ./perc-bs restore-sbr --file ~/Documents/Grok_Automation/perc-lsirec/backups/sbr-...-preflash-512.bin`, then `probe` again before retrying |
-| Steps 6–8 (hostboot/rescan) | IT SBR, Dell flash untouched | Either `restore-sbr` with the preflash backup (full undo), or cold power-cycle and `sudo ./perc-bs flash --resume --sas-address X`. If hostboot keeps failing, the IT firmware is balking at the MegaRAID flash. That is the gap below |
-| Step 10 or 11 | Flash erased or partly programmed | **Do not power off.** Rerun the printed `lsiutil` command by hand |
+| Steps 1–3 (unload, unbind, SBR backup) | Unchanged (stock SBR, Dell flash) | Fix the cause; rerun |
+| Step 4 (CFI dump) | Unchanged if it stops with `CFI Query failed` | Nothing was erased. Run `megarec-bs <pci> prepare`, then `flash-id` (manual section 5.3), and start again. Do not force it |
+| Steps 5–6 (`cleanflash ERASE`) | Flash already erased; SBR still STK | **Do not power off.** The Dell image is gone; keep the pre-erase dump. `restore-sbr` is not a full undo. Finish the remaining steps, or stop and keep the logs |
+| Steps 7–9 (halt, `writesbr`, `verifysbr`) | Flash erased; SBR may already be MOD | **Do not power off.** `restore-sbr` would restore only the Dell SBR, not the Dell firmware. Continue toward hostboot and the `lsiutil` program step, or keep the logs |
+| Steps 10–15 (hugepages, hostboot, rescan) | IT SBR, flash already erased | **Do not power off.** If hostboot or the wait for `1000:0087` fails, the tool stops before the `lsiutil` erase/program; a cold boot and `sudo ./perc-bs flash --resume --sas-address X` may still be usable. `restore-sbr` is not a full undo |
+| Steps 16–18 (`lsiutil` upload, erase, program) | Flash erased or partly programmed | **Do not power off.** Rerun the printed `lsiutil` command by hand |
+
+Without `--cleanflash`, the megarec erases are skipped, so a failure before the SBR write still leaves the Dell flash intact. That shorter path was not the one used on the tested card.
 
 ## Revert to Dell
 
@@ -188,11 +205,15 @@ Unit tests run only against `megarec-bs-sim` (a register and x16 AMD NOR model).
 ## Gaps vs DOS
 
 - `flash --cleanflash` reproduces the `BIGD1CRS` clean. `lsiutil 33` (MPI `TOOLBOX CLEAN`, run by the host-booted IT firmware) is a **different mechanism** from megarec's direct sector erase. Neither is claimed to equal the other. Without `--cleanflash`, the Linux path does what `D1-H710` does after DOS, but without the DOS clean before it.
-- The lsirec README calls MegaRAID→IT host boot **UNTESTED**: "not sure if it might balk at whatever MegaRAID stuff was left there". Fohdeesha never needed it, because DOS cleans first. `--cleanflash` exists for that reason.
-- Step 8 depends on the adapter reset in `halt`/`hostboot` reloading the new SBR, so the device comes back as `1000:0087`. lsirec's README describes it that way. It has not been observed on this card. If it doesn't happen, the tool stops before any erase and tells you to cold boot and use `--resume`.
-- 512-byte SBR read/write on this EEPROM (I2C `0x54`, 16-bit addressing, `DCR_SBR_SELECT 0xb500001b`) is new code. Only the 256-byte read has run on this card.
-- The SAS address can't be read from the card while it is in FAULT. It comes from you (the sticker).
-- `revert` has run only against the software model (BIG710 programmed on a 32 MB model and compared byte for byte). It has not run on this card. Programming ~2.1 million words through the 256K window takes far longer than an erase; the speed is untested.
+- The tool does not reboot between the `BIGD1MOD.sbr` write and `hostboot`; Fohdeesha's `BIGD1CRS` flow reboots into Linux in between. On the tested card, `hostboot` succeeded in the same run, and after rescan the device came back as `1000:0087` bound to `mpt3sas`. If that does not happen, the tool stops before the `lsiutil` erase and tells you to cold boot and use `--resume`.
+- 512-byte SBR read, write, and verify on this EEPROM (I2C `0x54`, 16-bit addressing, `DCR_SBR_SELECT 0xb500001b`) ran on the tested card: exact `BIGD1STK.sbr` match, then `BIGD1MOD.sbr` write with read-back verify.
+- The SAS address is not in the Dell MegaRAID SBR and cannot be read while the firmware is in FAULT. It comes from the sticker, or from an address you choose if there is no sticker. This tool never generates one. The tested card had no readable sticker and was given Fohdeesha's example `500605b123456777`.
+- `revert` has run only against the software model (BIG710 programmed on a 32 MB model and compared byte for byte). It has not run on hardware. The tested card's chip is 16 MB, so `megarec-bs` refuses `BIG710.rom` before erasing. Programming ~2.1 million words through the 256K window takes far longer than an erase; the speed is untested.
+- The lsirec README calls MegaRAID→IT host boot **UNTESTED**: "not sure if it might balk at whatever MegaRAID stuff was left there". Fohdeesha never needed it, because DOS cleans first. `--cleanflash` exists for that reason, and it is the path that was used.
+
+## Tested hardware
+
+Proven on one card, a Dell PERC H710 Adapter D1 in a Dell Precision T5810. The `flash --cleanflash` run on 2026-12-04 finished about 12:25 EST (America/Indianapolis) with `Firmware Product ID : 0x2214 (IT)`. The full record — hardware identifiers, the flash log, what has and has not been proven, the 520-byte disk reformat, and the performance measurements — is in [`docs/MANUAL.md`](docs/MANUAL.md) section 6 (PDF: [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf)).
 
 ## SBR layout (from the Fohdeesha images)
 
