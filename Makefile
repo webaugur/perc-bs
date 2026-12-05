@@ -29,6 +29,7 @@ pdf: docs/perc-bs-manual.pdf
 
 docs/perc-bs-manual.pdf: docs/MANUAL.md docs/pdf-header.tex
 	pandoc docs/MANUAL.md -o $@ --pdf-engine=xelatex --include-in-header=docs/pdf-header.tex \
+		--resource-path=docs \
 		-V documentclass=article -V geometry:margin=2.2cm -V fontsize=10pt \
 		-V colorlinks=true -V linkcolor=black -V urlcolor=blue \
 		-V mainfont="DejaVu Serif" -V sansfont="DejaVu Sans" -V monofont="DejaVu Sans Mono"

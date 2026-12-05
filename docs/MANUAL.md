@@ -298,7 +298,7 @@ The SAS address is not stored in the Dell firmware and is lost by the erase. Use
 sudo ./perc-bs flash --cleanflash --sas-address 500605b0XXXXXXXX
 ```
 
-The typed confirmation is `FLASH D1 0000:06:00.0` (with your PCI address). The run, in order: unload `megaraid_sas`/`mpt3sas`; unbind; back up the SBR and require an exact `BIGD1STK.sbr` match; dump the flash; two `megarec-bs cleanflash ERASE` passes (sector erases; the tested 16 MB chip takes a couple of minutes per pass); halt; write `BIGD1MOD.sbr` and verify it; reserve hugepages; `hostboot 9207-8.bin`; rescan until `1000:0087` binds `mpt3sas`; `lsiutil` upload, erase, and program `9207-8.bin`; it ends with `DONE`.
+The typed confirmation is `FLASH D1 0000:06:00.0` (with your PCI address). The run, in order: unload `megaraid_sas`/`mpt3sas`; unbind; back up the SBR and require an exact `BIGD1STK.sbr` match; dump the flash; two `megarec-bs cleanflash ERASE` passes (sector erases; the tested 16 MB chip takes a couple of minutes per pass); halt; write `BIGD1MOD.sbr` and verify it; reserve hugepages; `hostboot 9207-8.bin`; rescan until `1000:0087` binds `mpt3sas`; `lsiutil` upload, erase, and program `9207-8.bin`; it ends with `DONE`. The first destructive step is the first `megarec-bs cleanflash ERASE`, not the SBR write.
 
 Differences from Fohdeesha's DOS/Linux scripts that you should know:
 
@@ -323,9 +323,94 @@ On the tested card this ended with: `Firmware Product ID : 0x2214 (IT)`, `Firmwa
 
 # 6. What has and has not been proven
 
-Proven on one card (Dell PERC H710 Adapter D1, subsystem `1028:1f35`, revision 05): `megarec-bs prepare`, `megarec-bs identify` (CFI as in 5.3), and a `flash --cleanflash` run whose log records the SBR write with read-back verify, `IOC Host Boot successful`, and `lsiutil` `Verification succeeded`, followed by `setsas` and `verify` showing `0x2214 (IT)`. `megarec-bs cleanflash ERASE` (no image) ran as part of that path.
+All times below are America/Indianapolis (EST). This section records only what was observed on the one card named in 6.1, from the `perc-bs` logs under `~/Documents/Grok_Automation/perc-lsirec/backups/`, the kernel log, and the `fio` run saved in `~/Documents/Grok_Automation/sastest-bench/`.
 
-Not proven on hardware: `megarec-bs cleanflash ERASE <image>` (image programming) and `perc-bs revert`. They have been tested only against the software flash model in `tests/`. Revision B0 has never been run on hardware. Other cards were never tested and are refused.
+## 6.1 Tested hardware
+
+\begingroup\renewcommand{\tablefs}{\scriptsize}
+
+| | |
+|---|---|
+| Machine | Dell Precision T5810 (Tower5810), Ubuntu 26.04 LTS |
+| Slot / PCI | slot 5, `0000:06:00.0` |
+| Card | Dell PERC H710 Adapter, LSI SAS2208 (D1), PCI revision 05, subsystem `1028:1f35` |
+| Board label | `CN-0VM02C-75435-3C0-01UE-A03` |
+| Before the flash | Dell MegaRAID firmware, IOC fault `0x40000`. The option ROM froze POST, which is why this tool is all-Linux. PCI ID `1000:005b` |
+| Flash chip | 16 MB, CFI primary command set `0x0002` (AMD/Fujitsu), one erase region of 128 x 131072 bytes. CFI query failed until `megarec-bs prepare` had been run. **`BIG710.rom` does not fit and must never be programmed onto this chip.** |
+| SBR | Full 512-byte read: exact match for Fohdeesha `BIGD1STK.sbr` (I2C `0x54`, EEPROM type 1). There was no readable SAS-address sticker; the SBR SAS field was zero. |
+
+\endgroup
+
+## 6.2 Crossflash performed
+
+On 2026-12-04, `perc-bs flash --cleanflash` was run against this card (log `flash-20261204-121002.log`).
+
+* 09:47:53 — `probe`: exact `BIGD1STK.sbr` match, 512 bytes.
+* 12:10:02 — flash started; SAS address recorded as Fohdeesha's example `500605b123456777` (chosen because the card had no readable sticker, so later dumps match the Fohdeesha docs).
+* The run included: SBR backup with exact STK match; CFI dump of the 16 MB chip; two `megarec-bs cleanflash ERASE` passes (both completed 16 MB); `halt`; write of `BIGD1MOD.sbr` with read-back verify, then a second `verifysbr` match; `hostboot` of `9207-8.bin` (809436 bytes, `IOC Host Boot successful`); rescan, after which the device returned as `1000:0087` bound to `mpt3sas` (subsystem still `1028:1f35`).
+* 12:13:24–12:13:34 — `lsiutil` uploaded the whole 16 MB flash (`Complete (all sections)`) before its own erase.
+* 12:13:34–12:15:02 — `lsiutil` erased FLASH and persistent manufacturing pages.
+* 12:15:02–12:15:16 — `lsiutil` programmed `9207-8.bin` (`MPTFW-20.00.07.00-IT`); `Download succeeded`, `Verification succeeded`.
+* After a cold power cycle, `perc-bs setsas --sas-address 500605b123456777` ran `sas2flash -o -sasadd` at 12:24:38–12:24:48 (exit 0, `SAS Address Successfully Programmed`, adapter reset). `setsas` then runs `verify`. The flash was finished at about 12:25.
+
+`verify` / `sas2flash -c 0 -list` on this card reported:
+
+* `Firmware Product ID : 0x2214 (IT)`
+* `Firmware Version : 20.00.07.00`
+* `NVDATA Version : 14.01.00.06`
+* `NVDATA Product ID : SAS9207-8i`
+* `SAS Address : 500605b-1-2345-6777`
+* `BIOS Version : N/A`, `UEFI BSD Version : N/A` (no option ROM; the machine will not boot from disks on this card)
+* PCI `1000:0087`, driver `mpt3sas`
+
+Tool versions: `sas2flash` 20.00.00.00 (2014.09.18), `lsiutil` 1.72 (Sep 09, 2014).
+
+## 6.3 What is proven, and what is not
+
+Proven on this card: `megarec-bs prepare`; `megarec-bs identify` (CFI as in 5.3); 512-byte SBR read, write, and verify on this EEPROM (I2C `0x54`, 16-bit addressing); `flash --cleanflash` as logged above, including two no-image `megarec-bs cleanflash ERASE` passes, `hostboot`, and the device coming back as `1000:0087` on `mpt3sas` in the same run (no intervening reboot); `lsiutil` program with verification; `setsas` and `verify` showing `0x2214 (IT)`.
+
+Not proven on hardware: `megarec-bs cleanflash ERASE <image>` (image programming) and `perc-bs revert`. They have been tested only against the software flash model in `tests/`. `revert` cannot work on this 16 MB chip (section 7). Revision B0 has never been run on hardware. Other cards were never tested and are refused.
+
+## 6.4 Attached disks (520-byte sectors)
+
+SAS cables were attached only after `0x2214 (IT)` was verified. At 18:00:35–18:00:36 on 2026-12-04 the kernel attached two HITACHI `HUS72303CLAR3000` (rev C442) enterprise SAS disks on this adapter (`scsi 8:0:0:0` = `/dev/sdd`, `scsi 8:0:1:0` = `/dev/sde`). Both reported `Unsupported sector size 520`, `Medium format corrupted`, and a capacity of 0.
+
+At 00:41:49 on 2026-12-05, `/dev/sdd` (serial `YXG6YMXK`) reported `5860533168` 512-byte logical blocks (3.00 TB / 2.73 TiB): a capacity change from 0, i.e. it had been reformatted to 512-byte sectors. An ext4 filesystem was then created on it and mounted at 01:36:45. The tool used for that reformat was not recorded in the shell history that was checked; only the kernel's before-and-after state is.
+
+A completed reformat of the second disk (`/dev/sde`) was not found in the kernel log: there is no matching capacity-change message for it.
+
+## 6.5 Performance
+
+The screenshots below are from GNOME Resources and GNOME Disks on Tower5810, showing the same `/dev/sdd` HITACHI HUS72303CLAR3000 after the IT flash.
+
+![GNOME Resources: HITACHI HUS72303CLAR3000 at 100% drive activity, writing 94.06 MB/s, highest 113.87 MB/s, total read 9.89 GB](images/resources-hus723030-write.png){width=100%}
+
+![GNOME Disks: /dev/sdd, HITACHI HUS72303CLAR3000 (C442), 3,000,592,982,016 bytes, contents unknown](images/disks-hus723030-sdd.png){width=100%}
+
+### fio benchmarks
+
+A `fio` run was recorded on 2026-12-05 from 01:41:47 to 01:53:33 EST against the 2.7T ext4 filesystem on `/dev/sdd` (mounted at `/run/media/user/SASTEST`, 512-byte logical and physical sectors). Results are in `~/Documents/Grok_Automation/sastest-bench/`. All jobs reported `err=0`; ext4 `errors_count=0`.
+
+Method: fio 3.41, `ioengine=libaio`, `direct=1`, `size=16G`, `numjobs=1`, `group_reporting`. The layout job wrote a full 16 GiB sequentially (not time-based). Timed jobs used `runtime=60s` `time_based`. Test file: `/run/media/user/SASTEST/fio-bench-2026-12-05/fio-testfile` (removed after the run). Host: Tower5810, kernel 7.0.0-44-generic, I/O scheduler `bfq`, `max_sectors_kb=4096`, `nr_requests=256`, queue depth 254. Drive: HITACHI HUS72303CLAR3000 serial YXG6YMXK, rotational.
+
+Caveats (from the run notes): `ext4lazyinit` ran in the background for the whole window (the filesystem had just been created), which clearly depressed layout throughput and may still have inflated later write and random latency; the scheduler was `bfq`, not `mq-deadline` or `none`; random I/O used a 16 GiB file, not the full 2.7T, so seeks are short-stroke; `smartctl` and `dmesg` required root and were skipped.
+
+\begingroup\renewcommand{\tablefs}{\scriptsize}
+
+| Test | IOPS | Bandwidth | Avg completion latency |
+|------|------|-----------|------------------------|
+| Layout (16 GiB seq. write) | 63 | 63.6 MiB/s (66.7 MB/s) | 487 ms |
+| Seq. write 1 MiB QD32 | 150 | 151 MiB/s (158 MB/s) | 210 ms |
+| Seq. read 1 MiB QD32 | 153 | 153 MiB/s (161 MB/s) | 206 ms |
+| Rand. read 4 KiB QD1 | 149 | 596 KiB/s (610 kB/s) | 6.48 ms |
+| Rand. read 4 KiB QD32 | 391 | 1566 KiB/s (1603 kB/s) | 81.6 ms |
+| Rand. write 4 KiB QD1 | 141 | 565 KiB/s (579 kB/s) | 6.76 ms |
+| Rand. write 4 KiB QD32 | 336 | 1344 KiB/s (1377 kB/s) | 94.3 ms |
+| Rand. 70/30 rw 4 KiB QD16 | r 225 / w 95 | r 903 KiB/s (925 kB/s) / w 384 KiB/s (393 kB/s) | r 42.1 ms / w 65.3 ms |
+
+\endgroup
+
+Layout ran for 257737 ms to write 16.0 GiB. The timed jobs ran about 60 s each.
 
 # 7. Reverting to Dell firmware: limits you must understand
 
