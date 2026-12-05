@@ -809,7 +809,7 @@ def cmd_flash(args):
     if terrs:
         raise Abort("kit SBR templates: " + "; ".join(terrs))
     if rev == "B0" and card.revision == 0x05:
-        print("note: PCI revision 05; this card's SBR identified as D1 tonight.")
+        print("note: PCI revision 05; cards like this have identified as D1. Use --rev D1 unless the full SBR exactly equals BIGB0STK.sbr.")
     errs, warns = preflight(card, kit, rev, for_hostboot=True)
     out = os.path.abspath(os.path.expanduser(args.out))
     ts = stamp()
