@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 
+from . import __version__
 from . import hw
 from . import sbr as sbrmod
 
@@ -951,6 +952,7 @@ def cmd_restore_sbr(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="perc-bs", description="Dell PERC H710 Adapter -> LSI IT crossflash from Linux (no FreeDOS).")
+    p.add_argument("--version", action="version", version="%(prog)s " + __version__)
     p.add_argument("--kit", default=hw.DEFAULT_KIT, help="extracted Fohdeesha kit (default %(default)s)")
     p.add_argument("--out", default=hw.DEFAULT_OUT, help="backups and logs (default %(default)s)")
     p.add_argument("--pci", help="PCI address, e.g. 0000:06:00.0 (default: the only LSI device)")

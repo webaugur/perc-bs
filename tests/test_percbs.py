@@ -11,7 +11,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from percbs import sbr, hw, cli  # noqa: E402
+from percbs import sbr, hw, cli, __version__  # noqa: E402
 
 KIT = os.environ.get("PERC_BS_KIT", hw.DEFAULT_KIT)
 LIVE_256 = os.path.join(KIT, "sbr", "sbr-backup-2026-12-04.bin")
@@ -30,6 +30,12 @@ def fake_block(size, dev=0x005B, cls=0x010400):
 
 
 class TestPure(unittest.TestCase):
+    def test_version(self):
+        r = subprocess.run([sys.executable, os.path.join(REPO, "perc-bs"), "--version"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(__version__, r.stdout + r.stderr)
+
     def test_checksum_rule(self):
         blk = fake_block(0xE0)
         self.assertTrue(sbr.block_ok(blk))

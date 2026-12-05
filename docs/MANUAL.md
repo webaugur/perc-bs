@@ -1,8 +1,8 @@
 ---
-title: "perc-bs 1.0 Manual"
+title: "perc-bs 1.1 Manual"
 subtitle: "Building the tools, extracting the Fohdeesha kit, and crossflashing a Dell PERC H710 Adapter (D1) to LSI IT firmware from Linux"
 author: "David L Norris"
-date: "Release 1.0, December 2026"
+date: "Release 1.1, December 2026"
 ---
 
 # IMPORTANT NOTICE: READ BEFORE ANYTHING ELSE {-}

@@ -1,5 +1,7 @@
 # perc-bs: PERC H710 Adapter to LSI IT mode, from Linux
 
+Version 1.1. See [CHANGELOG.md](CHANGELOG.md).
+
 > **WARNING: NO WARRANTY. THIS CAN DESTROY THE CARD AND YOUR DATA.** Provided "AS IS" (see `LICENSE`). Use at your own risk; the authors and contributors are not liable for damage, data loss, or cost. The procedure erases the controller firmware, can permanently brick the card, leave the machine unbootable, destroy RAID metadata, and destroy data on attached disks: disconnect all drives from the card first, and never power off during an erase or program. Unofficial; may void warranty; not affiliated with or endorsed by Dell, LSI, Broadcom, or Fohdeesha. Firmware and tools are **not** in this repository. H710 Adapter D1 only; never the Mini, H710P, H810, or `p16-*`. `BIG710.rom` does not fit a 16 MB chip. Read [`docs/MANUAL.md`](docs/MANUAL.md) (PDF: [`docs/perc-bs-manual.pdf`](docs/perc-bs-manual.pdf)) first. It has the full notice, the firmware download and extract steps, and the build.
 
 Crossflash a **Dell PERC H710 Adapter** (full size, LSI SAS2208, PCI `1000:005b`, subsystem `1028:1f35`) to LSI IT firmware from **Ubuntu 26.04**. No FreeDOS, no Legacy Option ROMs, no PERC OROM utility.
